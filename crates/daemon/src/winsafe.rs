@@ -66,6 +66,17 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Text from a file Windows PowerShell wrote: UTF-16LE (its default for `>`), or UTF-8.
+pub fn decode_text(b: &[u8]) -> String {
+    let utf16le = b.starts_with(&[0xFF, 0xFE]) || (b.len() >= 4 && b[1] == 0 && b[3] == 0);
+    if utf16le {
+        let body = if b.starts_with(&[0xFF, 0xFE]) { &b[2..] } else { b };
+        let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)).into_owned()
+}
+
 /// A PowerShell command for `-EncodedCommand`: UTF-16LE, base64.
 pub fn encode_ps(cmd: &str) -> String {
     use base64::Engine;
@@ -267,7 +278,7 @@ mod imp {
             );
             std::process::Command::new("powershell").args(["-NoProfile", "-EncodedCommand", &super::encode_ps(&outer)]).status()?
         };
-        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        let output = super::decode_text(&std::fs::read(&log).unwrap_or_default());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&log);
         if !status.success() || !output.contains("Safe mode is ready.") {
@@ -290,6 +301,16 @@ mod tests {
         assert_eq!(quote_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#, "trailing backslashes doubled before the closing quote");
         assert_eq!(quote_arg(r"C:\no\space"), r"C:\no\space", "backslashes alone stay");
         assert_eq!(command_line(r"C:\Git\bin\bash.exe", &["-c".into(), "cd 'a b' && npm test".into()]), r#"C:\Git\bin\bash.exe -c "cd 'a b' && npm test""#);
+    }
+
+    #[test]
+    fn reads_what_powershell_writes() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("Safe mode is ready.\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert!(decode_text(&utf16).contains("Safe mode is ready."));
+        assert_eq!(decode_text("plain".as_bytes()), "plain");
+        assert_eq!(decode_text(b"\xEF\xBB\xBFbom"), "bom");
+        assert_eq!(decode_text(b""), "");
     }
 
     #[test]
