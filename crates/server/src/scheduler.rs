@@ -180,7 +180,19 @@ pub fn waiting_reason(job: &QueuedJob, machines: &[MachineView]) -> String {
     if machines.is_empty() {
         return "no machines are connected".into();
     }
-    let mut reasons: Vec<&str> = machines.iter().filter_map(|m| ineligible(job, m)).collect();
+    let mut reasons: Vec<String> = machines
+        .iter()
+        .filter_map(|m| {
+            let r = ineligible(job, m)?;
+            if r != "missing a required app" {
+                return Some(r.to_string());
+            }
+            // Name exactly what that machine lacks.
+            let have: &[String] = m.manifest.as_ref().map(|x| x.apps.as_slice()).unwrap_or(&[]);
+            let missing: Vec<&str> = job.spec.needs.apps.iter().filter(|a| !have.iter().any(|h| h.eq_ignore_ascii_case(a))).map(String::as_str).collect();
+            Some(format!("no {}", missing.join(" or ")))
+        })
+        .collect();
     reasons.sort();
     reasons.dedup();
     if reasons.is_empty() {
@@ -462,7 +474,7 @@ mod tests {
     fn waiting_reason_explains() {
         let mut j = job("j", "a", LoginMode::ByoApiKey);
         j.spec.needs.apps = vec!["xcode".into()];
-        assert!(waiting_reason(&j, &[machine("m", "r")]).contains("missing a required app"));
+        assert!(waiting_reason(&j, &[machine("m", "r")]).contains("no xcode"), "names the missing app");
         assert_eq!(waiting_reason(&j, &[]), "no machines are connected");
     }
 }

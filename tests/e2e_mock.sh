@@ -260,6 +260,18 @@ FJ=$(sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' "$T/fwd.out" | head -1)
 ih me cancel "$FJ" >/dev/null 2>&1; kill $FWD 2>/dev/null; wait $FWD 2>/dev/null
 check "the port closes with the job" "wait_for '! curl -sf --max-time 2 http://127.0.0.1:$RP/page.txt >/dev/null' 15"
 
+echo "25. a job needing the Android emulator goes only where one is installed (detected, not configured)"
+mkdir -p "$T/probe-none" "$T/probe-android/home/Library/Android/sdk/platform-tools" "$T/probe-android/home/Library/Android/sdk/emulator" "$T/probe-android/home/.android/avd"
+touch "$T/probe-android/home/Library/Android/sdk/platform-tools/adb" "$T/probe-android/home/Library/Android/sdk/emulator/emulator" "$T/probe-android/home/.android/avd/Pixel_8.ini"
+stop_daemon l1; stop_daemon l2
+start_daemon l1 IDLEHANDS_FAKE_TELEMETRY="$T/l1.tel" IDLEHANDS_PROBE_ROOT="$T/probe-none"; start_daemon l2 IDLEHANDS_PROBE_ROOT="$T/probe-none"
+wait_for '[ "$(machine_state rahul-mac)" = sharing ] && [ "$(machine_state priya-mac)" = sharing ]' 20
+J=$(submit_run --app android-emulator -- 'echo emulator-machine-ok')
+check "while no machine has it, the job waits and says why" "wait_for \"ih me job $J | head -1 | grep -q 'android-emulator'\" 20"
+stop_daemon l2; start_daemon l2 IDLEHANDS_PROBE_ROOT="$T/probe-android"
+check "once a machine has it, the job runs there" "wait_for 'status_is $J done' 40 && ih me job $J | head -1 | grep -q 'on priya-mac'"
+check "the machine list shows what it found" "ih me machines >/dev/null && ih me job $J | grep -q emulator-machine-ok"
+
 echo "22. the team server moves to a new address; every machine follows it"
 kill $SERVER; wait $SERVER 2>/dev/null
 PORT2=$((PORT + 1)); [ $PORT2 -gt 65000 ] && PORT2=$((PORT - 1))

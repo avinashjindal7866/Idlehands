@@ -57,7 +57,7 @@ export interface Machine {
   available: boolean;
   last_seen_ms: number;
   telemetry: { cpu_pct: number; mem_pct: number; on_battery: boolean; battery_pct: number | null; owner_idle_secs: number; paused: boolean };
-  manifest: { level: Level; clis: { name: string; version?: string | null }[]; os: string } | null;
+  manifest: { level: Level; clis: { name: string; version?: string | null; logged_in?: boolean }[]; os: string; apps?: string[] } | null;
   running_jobs: string[];
   running?: { id: string; requester: string; title: string; started_ms: number | null }[];
 }
@@ -214,7 +214,7 @@ const mockMachines: Machine[] = [
   {
     id: "rahul-mbp-x1", name: "rahul-mbp", user: "rahul", online: true, available: true, last_seen_ms: now,
     telemetry: { cpu_pct: 9, mem_pct: 37, on_battery: false, battery_pct: 100, owner_idle_secs: 1820, paused: false },
-    manifest: { level: "L2", clis: [{ name: "claude" }], os: "macos" }, running_jobs: ["job-7k2m9qxa"],
+    manifest: { level: "L2", clis: [{ name: "claude" }], os: "macos", apps: ["android-emulator", "android-sdk", "node", "java"] }, running_jobs: ["job-7k2m9qxa"],
   },
   {
     id: "priya-studio-q2", name: "priya-studio", user: "priya", online: true, available: false, last_seen_ms: now,

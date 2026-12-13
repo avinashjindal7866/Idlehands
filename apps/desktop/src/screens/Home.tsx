@@ -23,7 +23,9 @@ function MachineCard({ m, me, onSend }: { m: Machine; me: boolean; onSend: () =>
   const st = machineState(m);
   const info = machineStateInfo[st];
   const t = m.telemetry;
-  const clis = m.manifest?.clis.map((c) => c.name) ?? [];
+  const clis = m.manifest?.clis.filter((c) => c.logged_in !== false).map((c) => c.name) ?? [];
+  const special: Record<string, string> = { "android-emulator": "Android emulator", "ios-simulator": "iOS simulator", xcode: "Xcode", docker: "Docker" };
+  const apps = (m.manifest?.apps ?? []).filter((a) => special[a]).map((a) => special[a]);
   return (
     <div className={`card machine ${me ? "me" : ""}`}>
       <div className="machine-head">
@@ -45,6 +47,7 @@ function MachineCard({ m, me, onSend }: { m: Machine; me: boolean; onSend: () =>
       <div className="machine-foot">
         {m.manifest && <span className="tag" title="How jobs run there">{m.manifest.level === "L1" ? "Container" : m.manifest.level === "L2" ? "Safe" : "Full access"}</span>}
         {clis.slice(0, 2).map((c) => <span key={c} className="tag">{c}</span>)}
+        {apps.slice(0, 2).map((a) => <span key={a} className="tag" title="Detected on this machine">{a}</span>)}
         {m.running_jobs.length > 0 && <span className="tag">{m.running_jobs.length} job{m.running_jobs.length > 1 ? "s" : ""}</span>}
         {!me && st === "sharing" && <button className="btn small" onClick={onSend}>Send here</button>}
       </div>

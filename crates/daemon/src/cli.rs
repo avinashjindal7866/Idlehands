@@ -51,6 +51,9 @@ enum Cmd {
         /// Reach a port the command serves from this laptop: 3000, or LOCAL:REMOTE like 8080:3000.
         #[arg(long = "port")]
         port: Vec<String>,
+        /// Only run where this is installed, e.g. android-emulator, xcode, docker (see `idlehands doctor`).
+        #[arg(long = "app")]
+        apps: Vec<String>,
         /// The command (put it after --).
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -248,7 +251,7 @@ async fn real_main(cli: Cli) -> Result<()> {
             }
             worker::run(Config::load()?).await?
         }
-        Cmd::Run { wait_secs, machine, secrets, get, no_files, port, command } => {
+        Cmd::Run { wait_secs, machine, secrets, get, no_files, port, apps, command } => {
             let forwards = port.iter().map(|p| tunnel::parse_forward(p)).collect::<Result<Vec<_>>>()?;
             // Take the local ports first, so a busy port fails before anything is sent.
             let mut listeners = vec![];
@@ -267,7 +270,7 @@ async fn real_main(cli: Cli) -> Result<()> {
                 machine,
                 priority: Priority::Normal,
                 secrets,
-                apps: vec![],
+                apps,
                 collect: get,
                 no_files,
                 ports: forwards.iter().map(|f| f.1).collect(),
@@ -574,6 +577,8 @@ async fn doctor() -> Result<()> {
             println!("! {} {} is installed but not signed in: run `{}` once to sign in", c.name, c.version.unwrap_or_default(), c.name);
         }
     }
+    let apps = crate::apps::merge(&crate::apps::detect(&crate::apps::Probe::current()), &cfg.sharing.apps);
+    println!("can run: {}", if apps.is_empty() { "nothing detected (jobs that need an app go elsewhere)".to_string() } else { apps.join(", ") });
     let s = config::read_env_file("secrets.env");
     println!("{} secrets in ~/.idlehands/secrets.env (sent only by name, sealed per job)", s.len());
     println!("org key: {}", if config::read_env_file("org.env").is_empty() { "not set" } else { "set" });

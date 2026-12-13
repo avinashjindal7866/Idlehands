@@ -36,3 +36,16 @@ jobs:
       - run: cargo test -p idlehands-desktop
       - run: cd apps/desktop && npx tauri build --bundles app
       - run: tests/e2e_app.sh
+
+  levels:
+    # Real hidden user (L2) and real containers (L1, Linux): these runners allow sudo.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: git config --global user.email ci@example.com && git config --global user.name ci
+      - run: tests/e2e_levels.sh

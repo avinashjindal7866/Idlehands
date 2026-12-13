@@ -166,7 +166,7 @@ pub fn logged_in(cli: &str, probe: Option<&(bool, String)>, gemini_creds: bool) 
     }
 }
 
-pub fn build_manifest(cfg: &Config, clis: &[CliInfo]) -> Manifest {
+pub fn build_manifest(cfg: &Config, clis: &[CliInfo], apps: &[String]) -> Manifest {
     let profiles = std::fs::read_dir(config::profiles_dir())
         .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -174,7 +174,7 @@ pub fn build_manifest(cfg: &Config, clis: &[CliInfo]) -> Manifest {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         level: cfg.sharing.level,
-        apps: cfg.sharing.apps.clone(),
+        apps: crate::apps::merge(apps, &cfg.sharing.apps),
         clis: clis.to_vec(),
         install_packages: cfg.sharing.install_packages,
         warm_repos: cfg.sharing.warm_repos.clone(),
@@ -209,9 +209,15 @@ fn lock_file(path: &Path) -> Result<DaemonLock> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
+        // A process being started holds a copy of our files for a moment (between
+        // fork and exec), so a lock just released can look taken: retry briefly.
+        let deadline = Instant::now() + Duration::from_millis(1500);
         // SAFETY: flock on a file descriptor we own; released when the File is dropped.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            anyhow::bail!("Idlehands is already running on this machine (the app or `idlehands daemon`). Quit the other one first.");
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if Instant::now() >= deadline {
+                anyhow::bail!("Idlehands is already running on this machine (the app or `idlehands daemon`). Quit the other one first.");
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     Ok(DaemonLock(f))
@@ -274,6 +280,8 @@ pub async fn run(mut cfg: Config) -> Result<()> {
     let mut history: Vec<Telemetry> = Vec::new();
     let mut jobs: HashMap<String, RunningJob> = HashMap::new();
     let mut clis = detect_clis();
+    let mut apps = crate::apps::detect(&crate::apps::Probe::current());
+    tracing::info!("this machine has: {}", if apps.is_empty() { "no detected apps".to_string() } else { apps.join(", ") });
     let mut clis_at = Instant::now();
     let mut warned_level = false;
     let mut failing_since: Option<Instant> = None;
@@ -308,6 +316,7 @@ pub async fn run(mut cfg: Config) -> Result<()> {
         jobs.retain(|_, j| !j.handle.is_finished());
         if clis_at.elapsed() > Duration::from_secs(600) {
             clis = detect_clis();
+            apps = crate::apps::detect(&crate::apps::Probe::current());
             clis_at = Instant::now();
         }
 
@@ -330,7 +339,7 @@ pub async fn run(mut cfg: Config) -> Result<()> {
         }
         let available = cfg.sharing.enabled && decision.available && ready.is_ok();
         let running: Vec<LeaseRef> = jobs.iter().map(|(id, j)| LeaseRef { job_id: id.clone(), epoch: j.epoch }).collect();
-        let req = HeartbeatRequest { telemetry: t, manifest: Some(build_manifest(&cfg, &clis)), available, running };
+        let req = HeartbeatRequest { telemetry: t, manifest: Some(build_manifest(&cfg, &clis, &apps)), available, running };
 
         match client.post::<_, HeartbeatResponse>("/v1/heartbeat", &req).await {
             Ok(resp) => {
