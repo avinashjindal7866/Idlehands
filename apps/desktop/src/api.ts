@@ -193,6 +193,8 @@ export const api = {
   takeJoinLink: () => call<{ url: string; code: string } | null>("take_join_link"),
   messages: () => call<Message[]>("messages"),
   openDashboard: () => call<void>("open_dashboard"),
+  checkUpdate: () => call<{ current: string; latest: string | null }>("check_update"),
+  installUpdate: () => call<void>("install_update"),
   audit: () => call<{ id: number; at_ms: number; actor: string; action: string; target: string; detail: string }[]>("audit"),
   usage: (month: string | null) => call<{ month: string | null; people: PersonUsage[] }>("usage", { month }),
   sendMessage: (to: string, text: string) => call<void>("send_message", { to, text }),
@@ -351,6 +353,8 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
         { id: 2, at_ms: now - 26 * 3600_000, actor: "neha", action: "machine_joined", target: "build-box-linux", detail: "build-box" },
         { id: 1, at_ms: now - 27 * 3600_000, actor: "avinash", action: "invited", target: "neha", detail: "one-time code, 24 h" },
       ];
+    case "check_update":
+      return { current: "0.1.0", latest: null };
     case "usage":
       return {
         month: (args?.month as string) ?? null,

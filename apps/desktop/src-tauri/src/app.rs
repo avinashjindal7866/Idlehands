@@ -254,6 +254,53 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+// ---------- updates ----------
+
+/// Look for a newer signed release; install it if nothing borrowed runs here
+/// (or `force`), then restart. Returns the version found, if any.
+async fn update_if_quiet(app: &AppHandle, force: bool) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some(update) = app.updater().map_err(|x| x.to_string())?.check().await.map_err(|x| x.to_string())? else { return Ok(None) };
+    let version = update.version.clone();
+    let busy = app.try_state::<Arc<Core>>().is_some_and(|c| !c.running_here().is_empty());
+    if busy && !force {
+        tracing::info!("update {version} waits: a teammate's job is running here");
+        return Ok(Some(version));
+    }
+    update.download_and_install(|_, _| {}, || {}).await.map_err(|x| x.to_string())?;
+    tracing::info!("updated to {version}; restarting");
+    notify(app, "Idlehands updated", &format!("Now on version {version}."));
+    app.restart();
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Res<Value> {
+    use tauri_plugin_updater::UpdaterExt;
+    let current = app.package_info().version.to_string();
+    let latest = match app.updater() {
+        Ok(u) => u.check().await.ok().flatten().map(|u| u.version),
+        Err(_) => None,
+    };
+    Ok(json!({ "current": current, "latest": latest }))
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Res<()> {
+    update_if_quiet(&app, true).await.map(|_| ())
+}
+
+fn spawn_updater(app: AppHandle) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            if let Err(e) = update_if_quiet(&app, false).await {
+                tracing::debug!("update check: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+}
+
 // ---------- quitting ----------
 
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -358,13 +405,14 @@ pub fn run(background: bool) {
             }
         }))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(core)
         .invoke_handler(tauri::generate_handler![
             status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, evict, take_join_link, invite,
-            usage, audit, open_dashboard, messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
+            usage, audit, open_dashboard, check_update, install_update, messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
         ])
         .setup(move |app| {
             build_tray(app.handle())?;
@@ -385,6 +433,7 @@ pub fn run(background: bool) {
                 #[cfg(any(target_os = "linux", windows))]
                 let _ = app.deep_link().register_all();
             }
+            spawn_updater(app.handle().clone());
             let handle = app.handle().clone();
             let c = boot_core.clone();
             tokio::spawn(async move {

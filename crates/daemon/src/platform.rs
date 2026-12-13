@@ -244,7 +244,13 @@ mod tests {
         assert!(try_lock(&a));
         assert!(!try_lock(&b));
         drop(a);
-        assert!(try_lock(&b));
+        // A process being started elsewhere in the test run can hold a copy of the
+        // file for a moment (fork → exec), as the daemon's own lock retry allows for.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while !try_lock(&b) {
+            assert!(std::time::Instant::now() < end, "the lock is free once its holder closes it");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     #[test]

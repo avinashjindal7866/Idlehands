@@ -10,6 +10,7 @@ export default function SettingsScreen({ ctx }: { ctx: Ctx }) {
   const [person, setPerson] = useState("");
   const [leaving, setLeaving] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [update, setUpdate] = useState<{ current: string; latest: string | null } | null>(null);
   const st = ctx.status;
 
   const load = () => api.settings().then(setS).catch((e) => toast(String(e), true));
@@ -163,6 +164,16 @@ export default function SettingsScreen({ ctx }: { ctx: Ctx }) {
                 <div className="grow"><h3>{st.hosting ? "End this team" : "Leave this team"}</h3>
                   <p>{st.hosting ? "This Mac runs the team. Ending it disconnects everyone." : "Stops lending and removes this Mac from the team."}</p></div>
                 <button className="btn danger" onClick={() => setLeaving(true)}><Icon name="out" size={14} />{st.hosting ? "End team" : "Leave"}</button>
+              </div>
+            </div>
+            <div className="card set-card">
+              <div className="set-row">
+                <div className="grow"><h3>Updates</h3><p>{update == null ? `Idlehands ${st.version}. New versions install by themselves when no teammate's job is running here.` : update.latest ? `Version ${update.latest} is ready (you have ${update.current}).` : `You have the latest version (${update.current}).`}</p></div>
+                {update?.latest ? (
+                  <button className="btn primary" disabled={busy} onClick={async () => { setBusy(true); try { await api.installUpdate(); } catch (e) { toast(String(e), true); } finally { setBusy(false); } }}>Install and restart</button>
+                ) : (
+                  <button className="btn" onClick={async () => { try { setUpdate(await api.checkUpdate()); } catch (e) { toast(String(e), true); } }}>Check for updates</button>
+                )}
               </div>
             </div>
             <p className="faint" style={{ fontSize: 12 }}>Idlehands {st.version} · {st.user} on {st.device_id}</p>
