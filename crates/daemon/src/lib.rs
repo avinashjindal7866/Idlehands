@@ -19,5 +19,6 @@ pub mod setup;
 pub mod submit;
 pub mod telemetry;
 pub mod tunnel;
+pub mod winsafe;
 pub mod worker;
 pub mod workspace;

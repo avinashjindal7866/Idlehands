@@ -90,10 +90,12 @@ idlehands task create|claim|stop|done   ·   idlehands send <who> <text>   ·   
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | Desktop app | ✓ (universal) | ✓ (.deb, AppImage) | ✓ (.exe, .msi) |
-| Full access (L3) | ✓ | ✓ | ✓ (Git for Windows required) |
+| Full access (L3) | ✓ | ✓ | ✓ |
 | Container (L1) | ✓ with Docker | ✓ | ✓ with Docker Desktop |
-| Safe mode (L2) | ✓ | ✓ | not yet: the app says so and offers the other two |
+| Safe mode (L2) | ✓ hidden user + pf | ✓ hidden user + nftables | ✓ hidden account + Windows Firewall rule |
 | Login service | LaunchAgent | systemd --user | Task Scheduler |
+
+On Windows, jobs run in Git Bash, so install [Git for Windows](https://git-scm.com/download/win) (jobs need git anyway).
 
 Releases: tag `v*` → `.github/workflows/release.yml` builds everything; see [RELEASING.md](RELEASING.md) for signing.
 

@@ -130,3 +130,43 @@ async fn jobs_run_on_a_teammates_machine_on_every_os() {
     std::thread::sleep(Duration::from_secs(9));
     assert!(!marker.exists(), "the cancelled job was stopped");
 }
+
+/// Windows Safe mode for real: creates the hidden account and its firewall rule.
+/// Runs on CI (administrator) with IDLEHANDS_ALLOW_SYSTEM_CHANGES=1 and --ignored.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "creates a Windows account and firewall rule"]
+async fn windows_safe_mode_isolates_jobs() {
+    if std::env::var("IDLEHANDS_ALLOW_SYSTEM_CHANGES").as_deref() != Ok("1") {
+        return;
+    }
+    let mut t = team().await;
+    pair(&t, "me", "me-pc");
+    pair(&t, "rahul", "rahul-pc");
+    let cfg = home(&t, "rahul").join("config.json");
+    let mut c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    c["sharing"]["level"] = "L2".into();
+    std::fs::write(&cfg, c.to_string()).unwrap();
+    let o = ih(&t, "rahul", &["setup-l2"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let d = ih(&t, "rahul", &["doctor"]);
+    assert!(text(&d).contains("access level L2 ready"), "{}", text(&d));
+    assert!(text(&d).contains("firewall on"), "{}", text(&d));
+    start_daemon(&mut t, "rahul");
+    assert!(wait_for(40, || sharing(&t, "rahul-pc")), "{}", text(&ih(&t, "me", &["machines"])));
+
+    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "whoami"]);
+    assert!(text(&o).to_lowercase().contains("idlehands"), "runs as the hidden account: {}", text(&o));
+
+    let secret = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("ih-owner-secret.txt");
+    std::fs::write(&secret, "owner-private").unwrap();
+    let p = secret.display().to_string().replace('\\', "/");
+    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", &format!("cat '{p}' || echo denied")]);
+    assert!(!text(&o).contains("owner-private") && text(&o).contains("denied"), "cannot read the owner's files: {}", text(&o));
+    let _ = std::fs::remove_file(&secret);
+
+    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "curl -s -m 8 --noproxy '*' -o /dev/null https://example.com && echo direct-open || echo direct-blocked"]);
+    assert!(text(&o).contains("direct-blocked"), "firewall: {}", text(&o));
+    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "curl -s -m 20 -o /dev/null -w '%{http_code}' https://registry.npmjs.org/"]);
+    assert!(text(&o).contains("200"), "allowlisted sites work through the proxy: {}", text(&o));
+}

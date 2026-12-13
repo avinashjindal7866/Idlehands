@@ -19,6 +19,21 @@ pub struct Launch {
     /// Where the runner records the job's session id, so everything the job
     /// started can be found and stopped later (even after a crash).
     pub session_file: Option<PathBuf>,
+    /// Windows Safe mode: start the process as this account.
+    pub run_as: Option<RunAs>,
+}
+
+/// An account to start a process as (Windows Safe mode). Never printed.
+#[derive(Clone, PartialEq)]
+pub struct RunAs {
+    pub user: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for RunAs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RunAs({}, <password>)", self.user)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +48,8 @@ pub struct SandboxOpts {
     pub worker_label: Option<String>,
     /// Extra folders mounted into the container (host path, container path), e.g. caches.
     pub mounts: Vec<(PathBuf, String)>,
+    /// Windows Safe mode: the hidden account's password (decrypted for the owner).
+    pub l2_password: Option<String>,
 }
 
 const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -47,6 +64,40 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
             let mut args = vec!["-n".to_string(), NICE.to_string(), inner.program.clone()];
             args.extend(inner.args.iter().cloned());
             Launch { program: "nice".into(), args, inherit_env: true, ..inner }
+        }
+        // Windows Safe mode: the same clean start, as the hidden account (winsafe.rs).
+        AccessLevel::L2 if cfg!(windows) => {
+            let home = inner.home.clone().unwrap_or_else(|| inner.cwd.join(".home"));
+            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let mut path = vec![format!(r"{sys}\System32"), sys.clone(), format!(r"{sys}\System32\WindowsPowerShell\v1.0")];
+            // The shell's own tools (Git Bash: sh, sed, …) and git itself.
+            if let Some(dir) = Path::new(&inner.program).parent() {
+                path.insert(0, dir.display().to_string());
+                if let Some(root) = dir.parent() {
+                    path.insert(1, root.join("usr").join("bin").display().to_string());
+                    path.insert(2, root.join("cmd").display().to_string());
+                }
+            }
+            for extra in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Ok(pf) = std::env::var(extra) {
+                    path.push(format!(r"{pf}\nodejs"));
+                }
+            }
+            let mut env: Vec<(String, String)> = vec![
+                ("SystemRoot".into(), sys.clone()),
+                ("SystemDrive".into(), std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())),
+                ("ComSpec".into(), format!(r"{sys}\System32\cmd.exe")),
+                ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+                ("PATH".into(), path.join(";")),
+                ("HOME".into(), home.display().to_string()),
+                ("USERPROFILE".into(), home.display().to_string()),
+                ("TEMP".into(), home.join("tmp").display().to_string()),
+                ("TMP".into(), home.join("tmp").display().to_string()),
+            ];
+            env.extend(inner.env.iter().cloned());
+            let _ = std::fs::create_dir_all(home.join("tmp"));
+            let run_as = o.l2_password.clone().map(|password| RunAs { user: o.l2_user.clone(), password });
+            Launch { env, home: Some(home), inherit_env: false, run_as, ..inner }
         }
         AccessLevel::L2 => {
             let home = inner.home.clone().unwrap_or_else(|| inner.cwd.join(".home"));
@@ -63,7 +114,7 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
             args.push(inner.cwd.display().to_string());
             args.push(inner.program.clone());
             args.extend(inner.args.iter().cloned());
-            Launch { program: "sudo".into(), args, env: vec![], cwd: inner.cwd, home: Some(home), inherit_env: false, session_file: inner.session_file }
+            Launch { program: "sudo".into(), args, env: vec![], cwd: inner.cwd, home: Some(home), inherit_env: false, session_file: inner.session_file, run_as: None }
         }
         AccessLevel::L1 => {
             let rt = o.l1_runtime.clone().unwrap_or_else(|| "docker".into());
@@ -104,7 +155,7 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
             args.push(o.l1_image.clone());
             args.push(inner.program.clone());
             args.extend(inner.args.iter().cloned());
-            Launch { program: rt, args, env: vec![], cwd: inner.cwd, home: None, inherit_env: false, session_file: inner.session_file }
+            Launch { program: rt, args, env: vec![], cwd: inner.cwd, home: None, inherit_env: false, session_file: inner.session_file, run_as: None }
         }
     }
 }
@@ -132,6 +183,15 @@ pub fn job_has(level: AccessLevel, prog: &str) -> bool {
 /// Does the firewall stop the hidden user from connecting out directly? (Tries a
 /// direct connection as that user; a failure to connect means blocked.)
 pub fn l2_firewall_blocks(user: &str) -> bool {
+    if cfg!(windows) {
+        // The per-account outbound rule Safe mode setup creates.
+        return std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "if (Get-NetFirewallRule -DisplayName 'Idlehands jobs: no direct internet' -ErrorAction SilentlyContinue | Where-Object Enabled -eq 'True') { exit 0 } else { exit 1 }"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            && !user.is_empty();
+    }
     let probe = "exec 3<>/dev/tcp/1.1.1.1/443 2>/dev/null && echo open || echo blocked";
     let out = std::process::Command::new("sudo")
         .args(["-n", "-u", user, "--", "/bin/bash", "-c", &format!("( {probe} ) & p=$!; sleep 4; kill $p 2>/dev/null && echo blocked; wait $p 2>/dev/null; exit 0")])
@@ -155,6 +215,9 @@ pub fn l2_user_in_staff(user: &str) -> bool {
 
 /// Does the hidden L2 user exist on this machine?
 pub fn l2_user_exists(user: &str) -> bool {
+    if cfg!(windows) {
+        return std::process::Command::new("net").args(["user", user]).output().map(|o| o.status.success()).unwrap_or(false);
+    }
     std::process::Command::new("id").arg(user).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
@@ -212,6 +275,7 @@ mod tests {
             home: Some(PathBuf::from("/work/meta/home")),
             inherit_env: false,
             session_file: None,
+            run_as: None,
         }
     }
 
@@ -224,6 +288,7 @@ mod tests {
             container_name: Some("idlehands-job-x".into()),
             worker_label: Some("dev-1".into()),
             mounts: vec![(PathBuf::from("/w/cache/rahul"), "/idlehands-cache".into())],
+            l2_password: None,
         }
     }
 

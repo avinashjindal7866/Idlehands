@@ -711,9 +711,18 @@ impl Core {
         Ok(())
     }
 
-    /// Create the hidden user for safe mode (L2). Shows the macOS password prompt.
+    /// Create the hidden user for safe mode (L2). Shows the system's admin prompt.
+    #[allow(unreachable_code)]
     pub fn setup_safe_mode(&self) -> Result<()> {
         let cfg = Config::load()?;
+        #[cfg(windows)]
+        {
+            let owner = std::env::var("USERNAME").unwrap_or_else(|_| "owner".into());
+            let mut l2 = cfg.clone();
+            l2.sharing.level = AccessLevel::L2;
+            let script = idlehands::winsafe::setup_script(&cfg.sharing.l2_user, &worker::work_root(&l2), &owner, &idlehands::winsafe::secret_path());
+            return idlehands::winsafe::run_setup(&script);
+        }
         let owner = std::env::var("USER").unwrap_or_else(|_| "owner".into());
         let mut l2 = cfg.clone();
         l2.sharing.level = AccessLevel::L2;

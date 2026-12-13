@@ -68,7 +68,14 @@ pub fn work_root(cfg: &Config) -> PathBuf {
         return p.clone();
     }
     if cfg.sharing.level == AccessLevel::L2 {
-        if cfg!(target_os = "macos") { PathBuf::from("/Users/Shared/idlehands") } else { PathBuf::from("/var/lib/idlehands") }
+        if cfg!(windows) {
+            let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            PathBuf::from(pd).join("Idlehands").join("work")
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from("/Users/Shared/idlehands")
+        } else {
+            PathBuf::from("/var/lib/idlehands")
+        }
     } else {
         config::work_dir()
     }
@@ -189,7 +196,10 @@ pub fn build_manifest(cfg: &Config, clis: &[CliInfo], apps: &[String]) -> Manife
 /// Is the configured access level actually usable on this machine?
 pub fn level_ready(cfg: &Config, runtime: &Option<String>) -> Result<(), String> {
     if cfg!(windows) && cfg.sharing.level == AccessLevel::L2 {
-        return Err("Safe mode (separate hidden user) is not available on Windows yet; choose Full access for your own machines or Container with Docker".into());
+        if !sandbox::l2_user_exists(&cfg.sharing.l2_user) || crate::winsafe::stored_password().is_none() {
+            return Err("Safe mode needs a one-time setup on this PC (an admin prompt): run `idlehands setup-l2` or use Settings → Set up".into());
+        }
+        return Ok(());
     }
     match cfg.sharing.level {
         AccessLevel::L3 => Ok(()),
@@ -707,6 +717,87 @@ impl Drop for PidGuard {
 /// background processes before killing them and finishing the job.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 
+type Output = (&'static str, Box<dyn tokio::io::AsyncRead + Unpin + Send>);
+
+/// A started job process, however it was started.
+enum Running {
+    /// Started directly, in its own session / Job Object.
+    Normal(tokio::process::Child, crate::platform::ProcessGroup),
+    /// Windows Safe mode: started as the hidden account (winsafe.rs).
+    #[cfg(windows)]
+    AsUser(Arc<crate::winsafe::AsUser>, tokio::sync::oneshot::Receiver<Option<i32>>, Option<Option<i32>>),
+}
+
+impl Running {
+    fn start(l: &Launch) -> Result<(Self, Vec<Output>)> {
+        #[cfg(windows)]
+        if let Some(ra) = &l.run_as {
+            let (child, out, err) = crate::winsafe::spawn(&ra.user, &ra.password, &l.program, &l.args, &l.env, &l.cwd)
+                .with_context(|| format!("cannot start {} as {}", l.program, ra.user))?;
+            let child = Arc::new(child);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let c = child.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(c.wait_blocking());
+            });
+            let outs: Vec<Output> = vec![("stdout", Box::new(tokio::fs::File::from_std(out))), ("stderr", Box::new(tokio::fs::File::from_std(err)))];
+            return Ok((Running::AsUser(child, rx, None), outs));
+        }
+        let mut cmd = tokio::process::Command::new(&l.program);
+        cmd.args(&l.args).current_dir(&l.cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        for (k, v) in &l.env {
+            cmd.env(k, v);
+        }
+        // Its own group (a session on Unix, a Job Object on Windows): everything the
+        // job starts stays in it, even after re-parenting, so it can all be stopped.
+        crate::platform::ProcessGroup::prepare(&mut cmd);
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn().with_context(|| format!("cannot start {}", l.program))?;
+        let group = crate::platform::ProcessGroup::adopt(&child);
+        let mut outs: Vec<Output> = vec![];
+        if let Some(o) = child.stdout.take() {
+            outs.push(("stdout", Box::new(o)));
+        }
+        if let Some(e) = child.stderr.take() {
+            outs.push(("stderr", Box::new(e)));
+        }
+        Ok((Running::Normal(child, group), outs))
+    }
+
+    fn pid(&self) -> u32 {
+        match self {
+            Running::Normal(_, g) => g.pid,
+            #[cfg(windows)]
+            Running::AsUser(c, _, _) => c.pid,
+        }
+    }
+
+    /// Stop the process and everything it started.
+    fn kill(&self) {
+        match self {
+            Running::Normal(_, g) => g.kill(),
+            #[cfg(windows)]
+            Running::AsUser(c, _, _) => c.kill(),
+        }
+    }
+
+    /// The exit code once it ends (cancel-safe).
+    async fn wait(&mut self) -> Option<i32> {
+        match self {
+            Running::Normal(c, _) => c.wait().await.ok().and_then(|s| s.code()),
+            #[cfg(windows)]
+            Running::AsUser(_, rx, done) => {
+                if let Some(code) = done {
+                    return *code;
+                }
+                let code = rx.await.ok().flatten();
+                *done = Some(code);
+                code
+            }
+        }
+    }
+}
+
 /// Run a process, feeding each output line to `on_line`; returns how it ended.
 async fn run_process(
     l: &Launch,
@@ -716,18 +807,8 @@ async fn run_process(
     mut on_line: impl FnMut(&str, String),
     mut on_tick: impl FnMut(),
 ) -> Result<Exit> {
-    let mut cmd = tokio::process::Command::new(&l.program);
-    cmd.args(&l.args).current_dir(&l.cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    for (k, v) in &l.env {
-        cmd.env(k, v);
-    }
-    // Its own group (a session on Unix, a Job Object on Windows): everything the
-    // job starts stays in it, even after re-parenting, so it can all be stopped.
-    crate::platform::ProcessGroup::prepare(&mut cmd);
-    cmd.kill_on_drop(true);
-    let mut child = cmd.spawn().with_context(|| format!("cannot start {}", l.program))?;
-    let group = crate::platform::ProcessGroup::adopt(&child);
-    let pid = group.pid;
+    let (mut proc, outs) = Running::start(l)?;
+    let pid = proc.pid();
     if let Some(f) = &l.session_file {
         if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = std::io::Write::write_all(&mut fh, format!("{pid}\n").as_bytes());
@@ -736,19 +817,16 @@ async fn run_process(
     pids.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
     let _guard = PidGuard(pids.clone(), pid);
     let (tx, mut rx) = mpsc::channel::<(&'static str, String)>(1024);
-    for (name, pipe) in [("stdout", child.stdout.take().map(|o| Box::new(o) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)),
-                         ("stderr", child.stderr.take().map(|e| Box::new(e) as Box<dyn tokio::io::AsyncRead + Unpin + Send>))] {
-        if let Some(pipe) = pipe {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if tx.send((name, line)).await.is_err() {
-                        break;
-                    }
+    for (name, pipe) in outs {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send((name, line)).await.is_err() {
+                    break;
                 }
-            });
-        }
+            }
+        });
     }
     drop(tx);
     let deadline = tokio::time::Instant::now() + max;
@@ -761,7 +839,7 @@ async fn run_process(
         if let Some(code) = exited {
             if !outputs_open || tokio::time::Instant::now() >= drain_until {
                 // Main process is done; clean up anything it left running.
-                group.kill();
+                proc.kill();
                 return Ok(Exit::Code(code));
             }
         }
@@ -778,18 +856,18 @@ async fn run_process(
                 }
                 let reason = stop.borrow().clone();
                 if let Some(r) = reason {
-                    group.kill();
-                    let _ = child.wait().await;
+                    proc.kill();
+                    let _ = proc.wait().await;
                     return Ok(Exit::Stopped(r));
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                group.kill();
-                let _ = child.wait().await;
+                proc.kill();
+                let _ = proc.wait().await;
                 return Ok(Exit::TimedOut);
             }
-            status = child.wait(), if exited.is_none() => {
-                exited = Some(status?.code());
+            code = proc.wait(), if exited.is_none() => {
+                exited = Some(code);
                 drain_until = tokio::time::Instant::now() + DRAIN_AFTER_EXIT;
             }
         }
@@ -1103,6 +1181,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
         container_name: Some(container_name(job)),
         worker_label: Some(ctx.cfg.device_id.clone()),
         mounts,
+        l2_password: if cfg!(windows) && level == AccessLevel::L2 { crate::winsafe::stored_password() } else { None },
     };
 
     match &a.spec.kind {
@@ -1139,6 +1218,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 home: Some(dirs.meta.join("home")),
                 inherit_env: false,
                 session_file: Some(dirs.sessions_file()),
+                run_as: None,
             };
             let launch = sandbox::wrap(ctx.cfg.sharing.level, inner, &opts);
             let all = Arc::new(Mutex::new(String::new()));
@@ -1236,6 +1316,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                     home: Some(dirs.meta.join("home")),
                     inherit_env: false,
                     session_file: Some(dirs.sessions_file()),
+                    run_as: None,
                 };
                 let prep = sandbox::wrap(level, prep, &opts);
                 let exit = run_process(&prep, stop, Duration::from_secs(1800), &ctx.job_pids, |_, line| {
@@ -1253,7 +1334,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 Some(w) => envsetup::wrap_launch(w, &program, &args),
                 None => (program, args),
             };
-            let inner = Launch { program, args, env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false, session_file: Some(dirs.sessions_file()) };
+            let inner = Launch { program, args, env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false, session_file: Some(dirs.sessions_file()), run_as: None };
             let launch = sandbox::wrap(ctx.cfg.sharing.level, inner, &opts);
 
             let mut result: Option<(String, Option<f64>, bool)> = None;
@@ -1533,7 +1614,7 @@ mod tests {
     use super::*;
 
     fn launch(cmd: &str) -> Launch {
-        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true, session_file: None }
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true, session_file: None, run_as: None }
     }
 
     #[cfg(unix)]

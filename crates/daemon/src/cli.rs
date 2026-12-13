@@ -552,12 +552,24 @@ async fn real_main(cli: Cli) -> Result<()> {
         Cmd::GuardHook => hook::guard_hook(),
         Cmd::SetupL2 => {
             let cfg = Config::load()?;
-            let owner = std::env::var("USER").unwrap_or_else(|_| "owner".into());
-            println!("Run these once (they need your admin password) to create the hidden '{}' user:\n", cfg.sharing.l2_user);
-            for c in sandbox::l2_setup_commands(&cfg.sharing.l2_user, &worker::work_root(&cfg), &owner) {
-                println!("  {c}");
+            let owner = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "owner".into());
+            let mut l2 = cfg.clone();
+            l2.sharing.level = AccessLevel::L2;
+            #[cfg(windows)]
+            {
+                let script = crate::winsafe::setup_script(&cfg.sharing.l2_user, &worker::work_root(&l2), &owner, &crate::winsafe::secret_path());
+                println!("Setting up Safe mode: Windows asks for permission once…");
+                crate::winsafe::run_setup(&script)?;
+                println!("Done. Restart `idlehands daemon`; jobs will run as the hidden account '{}'.", cfg.sharing.l2_user);
             }
-            println!("\nThen restart `idlehands daemon`. Jobs will run as that user and cannot read your home folder or keychain.");
+            #[cfg(not(windows))]
+            {
+                println!("Run these once (they need your admin password) to create the hidden '{}' user:\n", cfg.sharing.l2_user);
+                for c in sandbox::l2_setup_commands(&cfg.sharing.l2_user, &worker::work_root(&l2), &owner) {
+                    println!("  {c}");
+                }
+                println!("\nThen restart `idlehands daemon`. Jobs will run as that user and cannot read your home folder or keychain.");
+            }
         }
         Cmd::ProfileLogin { user, cli } => {
             let dir = config::profiles_dir().join(&user).join(&cli);

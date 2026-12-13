@@ -83,6 +83,10 @@ jobs:
       - run: git config --global user.email ci@example.com; git config --global user.name ci
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Safe mode for real (hidden account + firewall)
+        env:
+          IDLEHANDS_ALLOW_SYSTEM_CHANGES: "1"
+        run: cargo test -p idlehands --test cross_platform -- --ignored --nocapture
       - uses: actions/setup-node@v4
         with:
           node-version: 22
