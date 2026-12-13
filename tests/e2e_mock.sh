@@ -116,6 +116,13 @@ OUT=$(cd "$REPO" && ih me run -- 'cat base.txt' 2>/dev/null); CODE=$?
 check "L1 command ran in the container" 'grep -q "^base$" <<<"$OUT" && [ $CODE -eq 0 ]'
 check "container had dropped capabilities and low CPU share" "grep -q -- '--cap-drop ALL' '$MOCK_LOG' && grep -q -- '--cpu-shares 256' '$MOCK_LOG'"
 J=$(cd "$REPO" && ih me delegate "Make hello" --login host-account | awk '{print $1}')
+DC="$T/dcrepo"; mkdir -p "$DC/.devcontainer" && cd "$DC" && git init -q \
+  && printf '{\n  // the project'"'"'s own container\n  "image": "mcr.microsoft.com/devcontainers/base:bookworm",\n  "postCreateCommand": "echo devcontainer-setup-ran",\n}\n' > .devcontainer/devcontainer.json \
+  && git add . && git -c user.email=t@t -c user.name=t commit -qm dc && cd - >/dev/null
+OUT=$(cd "$DC" && ih me run -- 'echo after-setup' 2>&1)
+check "L1 uses the project's devcontainer image" "grep -q 'mcr.microsoft.com/devcontainers/base:bookworm' '$MOCK_LOG'"
+check "and runs its setup command first" 'grep -q devcontainer-setup-ran <<<"$OUT" && grep -q after-setup <<<"$OUT"'
+check "the requester's caches are mounted into the container" "grep -q -- '/cache/avinash:/idlehands-cache' '$MOCK_LOG'"
 check "agent job refuses L1 and says why" "wait_for 'ih me job $J | grep -q \"agent jobs need access level L2 or L3\"' 15"
 ih me cancel "$J" >/dev/null
 stop_daemon l2; set_cfg l2 "c['sharing']['level']='L3'"; start_daemon l2
@@ -271,6 +278,24 @@ check "while no machine has it, the job waits and says why" "wait_for \"ih me jo
 stop_daemon l2; start_daemon l2 IDLEHANDS_PROBE_ROOT="$T/probe-android"
 check "once a machine has it, the job runs there" "wait_for 'status_is $J done' 40 && ih me job $J | head -1 | grep -q 'on priya-mac'"
 check "the machine list shows what it found" "ih me machines >/dev/null && ih me job $J | grep -q emulator-machine-ok"
+
+echo "26. a project starts on a machine that has never seen it"
+NP="$T/noderepo"; mkdir -p "$NP" && cd "$NP" && git init -q \
+  && printf '{"name":"np","version":"1.0.0","scripts":{"test":"echo node-tests-ran"}}' > package.json \
+  && printf '{"name":"np","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"np","version":"1.0.0"}}}' > package-lock.json \
+  && printf 'node_modules/\n' > .gitignore && git add . && git -c user.email=t@t -c user.name=t commit -qm np && cd - >/dev/null
+if command -v npm >/dev/null; then
+  OUT=$(cd "$NP" && ih me run -- 'npm test' 2>&1); CODE=$?
+  check "dependencies the snapshot left out are installed first (npm ci)" 'grep -q "preparing: npm ci" <<<"$OUT"'
+  check "then npm test runs and passes" 'grep -q node-tests-ran <<<"$OUT" && [ $CODE -eq 0 ]'
+else
+  echo "  - skipped npm checks: npm is not installed here"
+fi
+MP="$T/miserepo"; mkdir -p "$MP/sub dir" && cd "$MP" && git init -q && printf 'nodejs 22\n' > .tool-versions && echo x > "sub dir/f" \
+  && git add . && git -c user.email=t@t -c user.name=t commit -qm m && cd - >/dev/null
+OUT=$(cd "$MP" && ih me run -- 'echo "mise=$MISE_MOCK_ACTIVE"' 2>&1)
+check "the project's pinned tool versions are used (mise)" 'grep -q "mise=1" <<<"$OUT" && grep -q "mise install" "$MOCK_LOG"'
+check "plain projects are untouched" "! grep -q '\[idlehands\] preparing' <<<\"\$(cd $REPO && ih me run -- 'echo plain' 2>&1)\""
 
 echo "22. the team server moves to a new address; every machine follows it"
 kill $SERVER; wait $SERVER 2>/dev/null

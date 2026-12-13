@@ -31,6 +31,8 @@ pub struct SandboxOpts {
     /// marks this worker's containers (removed after a crash).
     pub container_name: Option<String>,
     pub worker_label: Option<String>,
+    /// Extra folders mounted into the container (host path, container path), e.g. caches.
+    pub mounts: Vec<(PathBuf, String)>,
 }
 
 const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -81,6 +83,10 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
                 "-w".into(),
                 "/work".into(),
             ];
+            for (host, inside) in &o.mounts {
+                args.push("-v".into());
+                args.push(format!("{}:{inside}", host.display()));
+            }
             if let Some(n) = &o.container_name {
                 args.push("--name".into());
                 args.push(n.clone());
@@ -109,6 +115,16 @@ pub fn detect_runtime() -> Option<String> {
 pub fn which(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+/// Is `prog` available to jobs at this level? (L2 runs with a fixed PATH; a
+/// container's contents are unknown here.)
+pub fn job_has(level: AccessLevel, prog: &str) -> bool {
+    match level {
+        AccessLevel::L3 => which(prog).is_some(),
+        AccessLevel::L2 => SAFE_PATH.split(':').any(|d| Path::new(d).join(prog).is_file()),
+        AccessLevel::L1 => false,
+    }
 }
 
 /// Does the hidden L2 user exist on this machine?
@@ -159,6 +175,7 @@ mod tests {
             network: false,
             container_name: Some("idlehands-job-x".into()),
             worker_label: Some("dev-1".into()),
+            mounts: vec![(PathBuf::from("/w/cache/rahul"), "/idlehands-cache".into())],
         }
     }
 
@@ -197,6 +214,7 @@ mod tests {
         assert!(joined.contains("--name idlehands-job-x"), "named so it can be removed when the job ends");
         assert!(joined.contains("--label idlehands.worker=dev-1"), "labelled so a crash leaves nothing behind");
         assert!(joined.contains("--init"), "a real init reaps and forwards signals");
+        assert!(joined.contains("-v /w/cache/rahul:/idlehands-cache"), "the requester's caches are mounted");
         assert!(joined.ends_with("node:22 npm test"));
     }
 

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Mock mise: records calls; `exec -- cmd…` marks the environment and runs cmd.
+echo "mise $*" >> "${MOCK_LOG:-/dev/null}"
+case "$1" in
+  trust|install) exit 0;;
+  exec) shift; [ "$1" = "--" ] && shift; export MISE_MOCK_ACTIVE=1; echo "mise-env-active" >&2; exec "$@";;
+  *) exit 0;;
+esac

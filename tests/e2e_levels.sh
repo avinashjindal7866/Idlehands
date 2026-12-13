@@ -54,6 +54,9 @@ OUT=$(run "cat '$OWNER_DIR/secret.txt' 2>&1; ls '$HOME' 2>&1 | head -3")
 check "jobs cannot read the owner's files" '! grep -q owner-private-code <<<"$OUT"'
 OUT=$(run 'echo "made-by-job" > out.txt; cat base.txt')
 check "jobs can read and write their own files" 'grep -q base <<<"$OUT"'
+run 'echo warm > "$npm_config_cache/marker"; echo "cache=$npm_config_cache"' > "$T/c1.out"
+OUT=$(run 'cat "$npm_config_cache/marker"')
+check "downloads are cached per person and kept between jobs" 'grep -q warm <<<"$OUT" && grep -q "/cache/avinash/npm" "$T/c1.out"'
 J=$(cd "$REPO" && ih me run --wait-secs 1 -- 'perl -e "setpgrp(0,0); sleep 300" & echo started' 2>&1 | sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' | head -1)
 check "a job with a background process finishes" "wait_for 'status_is $J done' 60"
 check "nothing of the hidden user keeps running afterwards" "wait_for '! pgrep -u idlehands >/dev/null' 15"

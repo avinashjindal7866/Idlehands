@@ -4,6 +4,7 @@ pub mod capacity;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod envsetup;
 pub mod executor;
 pub mod guard;
 pub mod hook;

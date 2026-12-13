@@ -4,6 +4,7 @@
 use crate::capacity::{self, Policy};
 use crate::client::{Client, status_of};
 use crate::config::{self, Config};
+use crate::envsetup;
 use crate::executor::{self, AgentEvent, OutputMode};
 use crate::guard::{self, Verdict};
 use crate::journal::Journal;
@@ -1052,13 +1053,45 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
         }
     }
     let max = Duration::from_secs(60 * a.spec.max_minutes.min(ctx.cfg.sharing.max_job_minutes).max(1) as u64);
+    // Get the project ready on this machine: dependencies the snapshot left out,
+    // the project's tool versions, its devcontainer (L1), and warm caches.
+    let level = ctx.cfg.sharing.level;
+    let sub = match &a.spec.kind {
+        JobKind::Command { command } => envsetup::split_cd(command).0,
+        _ => None,
+    };
+    let run_dir = sub.map(|s| dir.join(s)).unwrap_or_else(|| dir.clone());
+    let setup = envsetup::plan(&run_dir, &|p| sandbox::job_has(level, p), ctx.cfg.sharing.install_packages, level == AccessLevel::L1);
+    for n in &setup.notes {
+        ctx.emit(job, epoch, EventKind::Progress { text: n.clone() });
+    }
+    let mut mounts = vec![];
+    if level != AccessLevel::L3 {
+        // The owner's own caches serve L3; borrowed jobs get one set per requester.
+        let cache = envsetup::cache_dir(&ctx.work_root, &a.requester);
+        if std::fs::create_dir_all(&cache).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(ctx.work_root.join("cache"), std::fs::Permissions::from_mode(0o1777));
+                let _ = std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777));
+            }
+            if level == AccessLevel::L1 {
+                mounts.push((cache, "/idlehands-cache".to_string()));
+                env.extend(envsetup::cache_env(Path::new("/idlehands-cache")));
+            } else {
+                env.extend(envsetup::cache_env(&cache));
+            }
+        }
+    }
     let opts = SandboxOpts {
         l2_user: ctx.cfg.sharing.l2_user.clone(),
         l1_runtime: ctx.runtime.clone(),
-        l1_image: ctx.cfg.sharing.l1_image.clone(),
+        l1_image: setup.image.clone().unwrap_or_else(|| ctx.cfg.sharing.l1_image.clone()),
         network: true,
         container_name: Some(container_name(job)),
         worker_label: Some(ctx.cfg.device_id.clone()),
+        mounts,
     };
 
     match &a.spec.kind {
@@ -1082,9 +1115,13 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 }
             }
             ctx.emit(job, epoch, EventKind::Progress { text: format!("running: {command}") });
+            let prepared = match envsetup::split_cd(command) {
+                (Some(sub), rest) => format!("cd '{}' && {}", sub.replace('\'', r"'\''"), envsetup::wrap_command(&setup, rest)),
+                (None, rest) => envsetup::wrap_command(&setup, rest),
+            };
             let inner = Launch {
                 program: "/bin/sh".into(),
-                args: vec!["-c".into(), command.clone()],
+                args: vec!["-c".into(), prepared],
                 env,
                 cwd: dir.clone(),
                 home: Some(dirs.meta.join("home")),
@@ -1176,6 +1213,33 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
             }
             let settings = executor::guard_settings(&ctx.exe);
             let (program, args, mode) = executor::agent_command(cli, &full, &settings, &ctx.cfg.sharing.allowed_tools)?;
+            if !setup.steps.is_empty() {
+                let steps = envsetup::Plan { steps: setup.steps.clone(), ..Default::default() };
+                let prep = Launch {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), envsetup::wrap_command(&steps, "true")],
+                    env: env.clone(),
+                    cwd: dir.clone(),
+                    home: Some(dirs.meta.join("home")),
+                    inherit_env: false,
+                    session_file: Some(dirs.sessions_file()),
+                };
+                let prep = sandbox::wrap(level, prep, &opts);
+                let exit = run_process(&prep, stop, Duration::from_secs(1800), &ctx.job_pids, |_, line| {
+                    ctx.emit(job, epoch, EventKind::Output { stream: "out".into(), data: format!("{line}\n") })
+                }, || {})
+                .await?;
+                match exit {
+                    Exit::Code(Some(0)) => {}
+                    Exit::Stopped(r) => return Ok(Some(r)),
+                    _ => ctx.emit(job, epoch, EventKind::Progress { text: "project setup failed; the agent starts anyway and can fix it".into() }),
+                }
+            }
+            // The agent starts inside the project's tool environment, so its commands get the right versions.
+            let (program, args) = match &setup.wrap {
+                Some(w) => envsetup::wrap_launch(w, &program, &args),
+                None => (program, args),
+            };
             let inner = Launch { program, args, env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false, session_file: Some(dirs.sessions_file()) };
             let launch = sandbox::wrap(ctx.cfg.sharing.level, inner, &opts);
 
