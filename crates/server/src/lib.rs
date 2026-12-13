@@ -19,7 +19,7 @@ pub fn open_state(data_dir: &Path, offline_ms: u64) -> anyhow::Result<api::Share
 }
 
 /// Periodically move jobs off machines that stopped sending heartbeats.
-pub fn spawn_sweeper(state: api::Shared, every: Duration) {
+pub fn spawn_sweeper(state: api::Shared, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(every).await;
@@ -30,7 +30,7 @@ pub fn spawn_sweeper(state: api::Shared, every: Duration) {
                 _ => {}
             }
         }
-    });
+    })
 }
 
 /// A running coordinator (used by the desktop app to host a team).
@@ -38,13 +38,26 @@ pub struct Running {
     pub state: api::Shared,
     pub addr: std::net::SocketAddr,
     pub task: tokio::task::JoinHandle<()>,
+    /// Requeues jobs from silent machines; holds the database too.
+    pub sweeper: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    /// Stop serving and close the database (so its files can be deleted, also on Windows).
+    pub async fn stop(self) {
+        self.task.abort();
+        self.sweeper.abort();
+        let _ = self.task.await;
+        let _ = self.sweeper.await;
+        drop(self.state);
+    }
 }
 
 /// Open `data_dir` and serve the API on `listen` (e.g. "0.0.0.0:8787"; port 0 picks one).
 pub async fn start(data_dir: &Path, listen: &str, offline_ms: u64) -> anyhow::Result<Running> {
     let state = open_state(data_dir, offline_ms)?;
     state.store.lock().unwrap_or_else(|p| p.into_inner()).startup_grace(idlehands_proto::now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
-    spawn_sweeper(state.clone(), Duration::from_secs(5));
+    let sweeper = spawn_sweeper(state.clone(), Duration::from_secs(5));
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
     let app = api::router(state.clone());
@@ -53,5 +66,5 @@ pub async fn start(data_dir: &Path, listen: &str, offline_ms: u64) -> anyhow::Re
             tracing::error!("coordinator stopped: {e}");
         }
     });
-    Ok(Running { state, addr, task })
+    Ok(Running { state, addr, task, sweeper })
 }

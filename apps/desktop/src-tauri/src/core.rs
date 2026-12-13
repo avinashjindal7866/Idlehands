@@ -357,10 +357,11 @@ impl Core {
         Ok(port)
     }
 
-    fn stop_coordinator(&self) {
+    async fn stop_coordinator(&self) {
         lock(&self.advert).take();
-        if let Some(r) = lock(&self.coordinator).take() {
-            r.task.abort();
+        let running = lock(&self.coordinator).take();
+        if let Some(r) = running {
+            r.stop().await;
         }
     }
 
@@ -462,12 +463,18 @@ impl Core {
     pub async fn leave_team(&self) -> Result<()> {
         self.stop_worker();
         let hosting = lock(&self.coordinator).is_some() || load_host().is_some();
-        self.stop_coordinator();
+        self.stop_coordinator().await;
         let _ = std::fs::remove_file(config::config_path());
         let _ = std::fs::remove_file(config::paused_flag());
         if hosting {
             let _ = std::fs::remove_file(host_path());
-            let _ = std::fs::remove_dir_all(team_data_dir());
+            // Windows may release the database files a moment after they close.
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(team_data_dir()).is_ok() || !team_data_dir().exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         *lock(&self.engine_error) = None;
         Ok(())

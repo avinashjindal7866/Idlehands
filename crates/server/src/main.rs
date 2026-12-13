@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Serve { listen, offline_secs, advertise } => {
             let state = idlehands_server::open_state(&cli.data, offline_secs * 1000)?;
             state.store.lock().unwrap().startup_grace(now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
-            idlehands_server::spawn_sweeper(state.clone(), Duration::from_secs(5));
+            let _sweeper = idlehands_server::spawn_sweeper(state.clone(), Duration::from_secs(5));
             let app = idlehands_server::api::router(state.clone());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             let local = listener.local_addr()?;
