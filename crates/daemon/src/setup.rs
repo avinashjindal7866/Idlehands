@@ -19,13 +19,26 @@ const SHELL_ONLY: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PROM
 pub fn login_shell_env(shell: &Path, timeout: std::time::Duration) -> Option<Vec<(String, String)>> {
     const START: &str = "__IDLEHANDS_ENV_START__";
     let script = format!("printf '\\n{START}\\n'; env -0");
-    let mut child = std::process::Command::new(shell)
-        .args(["-l", "-i", "-c", &script])
+    let mut cmd = std::process::Command::new(shell);
+    cmd.args(["-l", "-i", "-c", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    // An interactive shell tries to take over the terminal; started from a
+    // background process it would be stopped for that (SIGTTOU/SIGTTIN) and hang.
+    // In its own session it has no terminal to take.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and only affects the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = vec![];
@@ -199,9 +212,18 @@ mod tests {
     use super::*;
 
     fn fake_shell(dir: &Path, body: &str) -> PathBuf {
+        fake_shell_with(dir, body, true)
+    }
+
+    fn fake_shell_with(dir: &Path, body: &str, warm: bool) -> PathBuf {
         let p = dir.join("fakesh");
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // macOS scans a brand-new executable on its first run, which can take many
+        // seconds; run it once here so the timed calls measure the loader, not the scan.
+        if warm {
+            let _ = std::process::Command::new(&p).args(["-c", "true"]).stdin(std::process::Stdio::null()).output();
+        }
         p
     }
 
@@ -210,7 +232,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         // Like a real shell: prints noise from .zshrc first, then runs the -c script.
         let sh = fake_shell(d.path(), "echo 'welcome banner'\nexport PATH=/opt/homebrew/bin:/usr/bin JAVA_HOME=/jdk 'MULTI=a b'\nexport JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/corp.jks'\nexport SHLVL=3\nshift 3; eval \"$1\"");
-        let env = login_shell_env(&sh, std::time::Duration::from_secs(5)).unwrap();
+        let env = login_shell_env(&sh, std::time::Duration::from_secs(10)).unwrap();
         let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         assert_eq!(get("PATH").as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
         assert_eq!(get("JAVA_HOME").as_deref(), Some("/jdk"));
@@ -233,7 +255,7 @@ mod tests {
     #[test]
     fn a_hanging_or_broken_shell_profile_does_not_block_startup() {
         let d = tempfile::tempdir().unwrap();
-        let hang = fake_shell(d.path(), "sleep 30");
+        let hang = fake_shell_with(d.path(), "sleep 30", false);
         let t = std::time::Instant::now();
         assert!(login_shell_env(&hang, std::time::Duration::from_millis(500)).is_none());
         assert!(t.elapsed() < std::time::Duration::from_secs(3));

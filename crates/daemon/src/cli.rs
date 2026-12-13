@@ -576,6 +576,13 @@ async fn doctor() -> Result<()> {
         Ok(()) => println!("✓ access level {:?} ready", cfg.sharing.level),
         Err(e) => println!("✗ {e}"),
     }
+    if cfg.sharing.level == AccessLevel::L2 && sandbox::l2_user_exists(&cfg.sharing.l2_user) {
+        if sandbox::l2_firewall_blocks(&cfg.sharing.l2_user) {
+            println!("✓ firewall on: Safe-mode jobs reach only allowlisted sites, through the proxy");
+        } else {
+            println!("✗ firewall off: Safe-mode jobs could connect around the allowlist; run `idlehands setup-l2` again");
+        }
+    }
     let clis = worker::detect_clis();
     if clis.is_empty() {
         println!("! no agent CLI found (claude, codex, gemini, cursor-agent): this machine can still run commands");

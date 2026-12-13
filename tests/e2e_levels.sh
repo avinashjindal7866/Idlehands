@@ -36,14 +36,15 @@ run() { (cd "$REPO" && ih me run --wait-secs 120 -- "$@" 2>"$T/run.err"); }
 
 echo "L2: the hidden user, set up with the exact commands Idlehands prints"
 pair l2 rahul l2-machine L2
-ih l2 setup-l2 | grep -E '^\s+sudo ' | sed 's/^ *//' > "$T/setup.sh"
+ih l2 setup-l2 | grep -E '^  [^ ]' | sed 's/^  //' > "$T/setup.sh"
 check "setup prints admin commands" "[ -s $T/setup.sh ]"
 bash -e "$T/setup.sh" >"$T/setup.out" 2>&1 || { cat "$T/setup.out"; }
 check "the hidden user exists" "id idlehands >/dev/null 2>&1"
 if [ "$(uname)" = Darwin ]; then
   check "the hidden user is not in staff (which can read home folders)" "dsmemberutil checkmembership -U idlehands -G staff | grep -q 'not a member'"
 fi
-check "doctor says L2 is ready" "ih l2 doctor | grep -q 'access level L2 ready'"
+ih l2 doctor > "$T/doctor.txt" 2>&1
+check "doctor says L2 is ready" "grep -q 'access level L2 ready' $T/doctor.txt"
 check "a reader that stops early does not crash the CLI" "ih l2 doctor | head -1 >/dev/null; [ \${PIPESTATUS[0]} -ne 101 ]"
 # Something private of the owner's, with ordinary permissions (folder 755, file 644).
 OWNER_DIR="$HOME/ih-owner-project-$PORT"; mkdir -p "$OWNER_DIR"; chmod 755 "$OWNER_DIR"; echo "owner-private-code" > "$OWNER_DIR/secret.txt"
@@ -58,9 +59,19 @@ OUT=$(run "cat '$OWNER_DIR/secret.txt' 2>&1; ls '$HOME' 2>&1 | head -3")
 check "jobs cannot read the owner's files" '! grep -q owner-private-code <<<"$OUT"'
 OUT=$(run 'echo "made-by-job" > out.txt; cat base.txt')
 check "jobs can read and write their own files" 'grep -q base <<<"$OUT"'
-run 'echo warm > "$npm_config_cache/marker"; echo "cache=$npm_config_cache"' > "$T/c1.out"
+run 'mkdir -p "$npm_config_cache" && echo warm > "$npm_config_cache/marker"; echo "cache=$npm_config_cache"' > "$T/c1.out"
 OUT=$(run 'cat "$npm_config_cache/marker"')
 check "downloads are cached per person and kept between jobs" 'grep -q warm <<<"$OUT" && grep -q "/cache/avinash/npm" "$T/c1.out"'
+if command -v curl >/dev/null; then
+  OUT=$(run 'curl -s -m 8 --noproxy "*" -o /dev/null https://example.com && echo direct-open || echo direct-blocked')
+  check "firewall: a Safe-mode job cannot connect around the proxy" 'grep -q direct-blocked <<<"$OUT"'
+  OUT=$(run 'curl -s -m 20 -o /dev/null -w "%{http_code}" https://registry.npmjs.org/ || echo failed')
+  check "an allowlisted registry works through the proxy" 'grep -q "^200" <<<"$OUT"'
+  OUT=$(run 'curl -s -m 8 -o /dev/null https://example.com && echo proxy-open || echo proxy-blocked')
+  check "the proxy refuses sites that are not allowlisted" 'grep -q proxy-blocked <<<"$OUT"'
+  ih l2 doctor > "$T/doctor2.txt" 2>&1
+  check "doctor confirms the firewall" "grep -q 'firewall on' $T/doctor2.txt"
+fi
 J=$(cd "$REPO" && ih me run --wait-secs 1 -- 'perl -e "setpgrp(0,0); sleep 300" & echo started' 2>&1 | sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' | head -1)
 check "a job with a background process finishes" "wait_for 'status_is $J done' 60"
 check "nothing of the hidden user keeps running afterwards" "wait_for '! pgrep -u idlehands >/dev/null' 15"

@@ -127,6 +127,20 @@ pub fn job_has(level: AccessLevel, prog: &str) -> bool {
     }
 }
 
+/// Does the firewall stop the hidden user from connecting out directly? (Tries a
+/// direct connection as that user; a failure to connect means blocked.)
+pub fn l2_firewall_blocks(user: &str) -> bool {
+    let probe = "exec 3<>/dev/tcp/1.1.1.1/443 2>/dev/null && echo open || echo blocked";
+    let out = std::process::Command::new("sudo")
+        .args(["-n", "-u", user, "--", "/bin/bash", "-c", &format!("( {probe} ) & p=$!; sleep 4; kill $p 2>/dev/null && echo blocked; wait $p 2>/dev/null")])
+        .output();
+    out.map(|o| {
+        let t = String::from_utf8_lossy(&o.stdout);
+        o.status.success() && t.contains("blocked") && !t.contains("open")
+    })
+    .unwrap_or(false)
+}
+
 /// On macOS, is the hidden user (wrongly) in `staff`, which can read home folders?
 pub fn l2_user_in_staff(user: &str) -> bool {
     cfg!(target_os = "macos")
@@ -155,15 +169,30 @@ pub fn l2_setup_commands(user: &str, work_root: &Path, owner: &str) -> Vec<Strin
             format!("sudo dscl . -create /Users/{user} IsHidden 1"),
             format!("sudo mkdir -p {w} && sudo chown {owner}:staff {w} && sudo chmod 1777 {w}"),
             format!("echo '{owner} ALL=({user}) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/idlehands && sudo chmod 440 /etc/sudoers.d/idlehands"),
+            // Firewall: the hidden user reaches only this machine (where the allowlist proxy
+            // listens). Loaded into Apple's own anchor slot, so /etc/pf.conf is not edited.
+            format!("printf 'pass out quick on lo0 user {user}\\nblock drop out quick user {user}\\n' | sudo tee /etc/pf.anchors/idlehands >/dev/null"),
+            "sudo pfctl -a com.apple/idlehands -f /etc/pf.anchors/idlehands && sudo pfctl -E 2>/dev/null; true".to_string(),
+            format!("printf '{}' | sudo tee /Library/LaunchDaemons/dev.idlehands.firewall.plist >/dev/null", MAC_FIREWALL_PLIST.replace('\n', "\\n")),
         ]
     } else {
         vec![
             format!("sudo useradd --system --no-create-home --shell /usr/sbin/nologin {user}"),
             format!("sudo mkdir -p {w} && sudo chown {owner} {w} && sudo chmod 1777 {w}"),
             format!("echo '{owner} ALL=({user}) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/idlehands && sudo chmod 440 /etc/sudoers.d/idlehands"),
+            // Firewall: the hidden user reaches only this machine (the allowlist proxy).
+            format!("printf 'table inet idlehands {{\\n chain out {{\\n  type filter hook output priority 0; policy accept;\\n  meta skuid \"{user}\" oif \"lo\" accept\\n  meta skuid \"{user}\" drop\\n }}\\n}}\\n' | sudo tee /etc/idlehands-firewall.nft >/dev/null"),
+            "(sudo nft delete table inet idlehands 2>/dev/null || true) && sudo nft -f /etc/idlehands-firewall.nft".to_string(),
+            format!("printf '{}' | sudo tee /etc/systemd/system/idlehands-firewall.service >/dev/null && (sudo systemctl enable idlehands-firewall.service 2>/dev/null || true)", LINUX_FIREWALL_UNIT.replace('\n', "\\n")),
         ]
     }
 }
+
+/// Re-applies the job firewall at boot (macOS).
+const MAC_FIREWALL_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>dev.idlehands.firewall</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>/sbin/pfctl -a com.apple/idlehands -f /etc/pf.anchors/idlehands; /sbin/pfctl -E</string></array><key>RunAtLoad</key><true/></dict></plist>\n";
+
+/// Re-applies the job firewall at boot (Linux).
+const LINUX_FIREWALL_UNIT: &str = "[Unit]\nDescription=Idlehands job firewall\nAfter=network.target\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'nft delete table inet idlehands 2>/dev/null; nft -f /etc/idlehands-firewall.nft'\n[Install]\nWantedBy=multi-user.target\n";
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +273,9 @@ mod tests {
         let cmds = l2_setup_commands("idlehands", Path::new("/Users/Shared/idlehands"), "avinash");
         assert!(cmds.iter().any(|c| c.contains("idlehands")));
         assert!(cmds.iter().any(|c| c.contains("sudoers.d")));
+        let fw = if cfg!(target_os = "macos") { "pfctl -a com.apple/idlehands" } else { "nft -f /etc/idlehands-firewall.nft" };
+        assert!(cmds.iter().any(|c| c.contains(fw)), "the job firewall is set up");
+        assert!(cmds.iter().any(|c| c.contains("dev.idlehands.firewall") || c.contains("idlehands-firewall.service")), "and comes back after a reboot");
         if cfg!(target_os = "macos") {
             assert!(cmds.iter().any(|c| c.contains("dseditgroup -o create")), "its own group");
             assert!(cmds.iter().any(|c| c.contains("PrimaryGroupID")), "not staff");
