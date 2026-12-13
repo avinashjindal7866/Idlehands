@@ -66,6 +66,13 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// A PowerShell command for `-EncodedCommand`: UTF-16LE, base64.
+pub fn encode_ps(cmd: &str) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = cmd.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 /// The one-time admin PowerShell script that creates the account, its work
 /// folder, its firewall rule, and stores its password encrypted for the owner.
 pub fn setup_script(user: &str, work_root: &Path, owner: &str, secret: &Path) -> String {
@@ -244,22 +251,21 @@ mod imp {
         let q = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
         let (sp, lp) = (q(&path), q(&log));
         let inner = format!("try {{ & {{ . '{sp}' }} *> '{lp}' }} catch {{ ($_ | Out-String) | Out-File -Append -FilePath '{lp}'; exit 1 }}");
+        // -EncodedCommand (UTF-16LE, base64) carries the command through every layer
+        // of Windows command-line quoting untouched, including Start-Process.
+        let encoded = super::encode_ps(&inner);
         let elevated = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }"])
+            .args(["-NoProfile", "-EncodedCommand", &super::encode_ps("if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }")])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         let status = if elevated {
-            std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &inner]).status()?
+            std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded]).status()?
         } else {
-            let wrapped = inner.replace('\'', "''");
-            std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!("$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{wrapped}'; exit $p.ExitCode"),
-                ])
-                .status()?
+            let outer = format!(
+                "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'); exit $p.ExitCode"
+            );
+            std::process::Command::new("powershell").args(["-NoProfile", "-EncodedCommand", &super::encode_ps(&outer)]).status()?
         };
         let output = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&path);
@@ -284,6 +290,12 @@ mod tests {
         assert_eq!(quote_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#, "trailing backslashes doubled before the closing quote");
         assert_eq!(quote_arg(r"C:\no\space"), r"C:\no\space", "backslashes alone stay");
         assert_eq!(command_line(r"C:\Git\bin\bash.exe", &["-c".into(), "cd 'a b' && npm test".into()]), r#"C:\Git\bin\bash.exe -c "cd 'a b' && npm test""#);
+    }
+
+    #[test]
+    fn encodes_powershell_commands() {
+        // The documented example: "dir" → "ZABpAHIA".
+        assert_eq!(encode_ps("dir"), "ZABpAHIA");
     }
 
     #[test]
