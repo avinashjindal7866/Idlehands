@@ -58,6 +58,8 @@ pub fn router(state: Shared) -> Router {
         .route("/health", get(|| async { Json(json!({ "ok": true, "service": "idlehands" })) }))
         .route("/v1/pair", post(pair))
         .route("/v1/me", get(me))
+        .route("/v1/team", get(team))
+        .route("/v1/invites", post(invite))
         .route("/v1/heartbeat", post(heartbeat))
         .route("/v1/machines", get(machines))
         .route("/v1/jobs", post(submit).get(my_jobs))
@@ -93,6 +95,26 @@ async fn pair(State(s): State<Shared>, Json(b): Json<PairReq>) -> Res<Value> {
 
 async fn me(State(s): State<Shared>, h: HeaderMap) -> Res<Device> {
     Ok(Json(auth(&s, &h)?))
+}
+
+async fn team(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
+    let d = auth(&s, &h)?;
+    let st = store(&s);
+    let t = st.team()?;
+    Ok(Json(json!({ "id": t.id, "name": t.name, "me": d.user, "admin": st.is_admin(&d.user)?, "members": st.members(now_ms())? })))
+}
+
+#[derive(Deserialize)]
+struct InviteBody {
+    user: String,
+}
+
+async fn invite(State(s): State<Shared>, h: HeaderMap, Json(b): Json<InviteBody>) -> Res<Value> {
+    let d = auth(&s, &h)?;
+    const DAY: u64 = 24 * 3600 * 1000;
+    let now = now_ms();
+    let code = store(&s).invite_by(&d.user, b.user.trim(), DAY, now)?;
+    Ok(Json(json!({ "user": b.user.trim(), "code": code, "expires_ms": now + DAY })))
 }
 
 async fn heartbeat(State(s): State<Shared>, h: HeaderMap, Json(b): Json<HeartbeatRequest>) -> Res<Value> {

@@ -241,3 +241,44 @@ async fn concurrent_heartbeats_never_double_assign() {
     assert_eq!(n, all.len(), "a job was handed to two machines");
     assert_eq!(n, 20, "10 machines × 2 slots take all 20 jobs");
 }
+
+#[tokio::test]
+async fn admins_invite_teammates_over_http_and_members_cannot() {
+    let s = start().await;
+    let (admin, _) = pair(&s, "avinash", "avinash-mac").await;
+    s.state.store.lock().unwrap().set_admin("avinash", true, now_ms()).unwrap();
+    s.state.store.lock().unwrap().set_team_name("Payments squad").unwrap();
+
+    let (st, team) = get(&s, &admin, "/v1/team").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(team["name"], "Payments squad");
+    assert_eq!(team["me"], "avinash");
+    assert_eq!(team["admin"], true);
+
+    let (st, inv) = post(&s, &admin, "/v1/invites", json!({ "user": "rahul" })).await;
+    assert_eq!(st, StatusCode::OK);
+    let code = inv["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 11, "XXXXX-XXXXX");
+
+    // The invited teammate pairs with the code, typed in lower case.
+    let v: Value = Client::new()
+        .post(format!("{}/v1/pair", s.url))
+        .json(&json!({ "code": code.to_lowercase(), "device_name": "rahul-mac", "public_key": KEY }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rahul = v["token"].as_str().unwrap().to_string();
+    let (_, team) = get(&s, &rahul, "/v1/team").await;
+    assert_eq!(team["admin"], false);
+    assert_eq!(team["members"].as_array().unwrap().len(), 2);
+
+    let (st, _) = post(&s, &rahul, "/v1/invites", json!({ "user": "priya" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "members cannot invite");
+    let (st, _) = post(&s, &admin, "/v1/invites", json!({ "user": "bad name!" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = get(&s, "nope", "/v1/team").await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

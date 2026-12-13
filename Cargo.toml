@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/server", "crates/daemon"]
+members = ["crates/proto", "crates/server", "crates/daemon", "apps/desktop/src-tauri"]
+# The desktop app needs a GUI toolkit; plain `cargo build/test` covers the engine only.
+default-members = ["crates/proto", "crates/server", "crates/daemon"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,7 +12,6 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -28,4 +29,4 @@ sysinfo = "0.33"
 tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"

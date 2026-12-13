@@ -25,6 +25,14 @@ enum Cmd {
     },
     /// Create a one-time pairing code for a teammate (valid 24h).
     Invite { user: String },
+    /// Let a person invite others from the app (`--off` to remove).
+    SetAdmin {
+        user: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Name the team (shown in the app and on the local network).
+    SetName { name: String },
     /// Limit how many jobs one person can run at once.
     SetLimit { user: String, max_running: usize },
 }
@@ -49,6 +57,16 @@ async fn main() -> anyhow::Result<()> {
             let state = idlehands_server::open_state(&cli.data, 90_000)?;
             let code = state.store.lock().unwrap().create_invite(&user, 24 * 3600 * 1000, now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
             println!("Pairing code for {user}: {code}\nOn their machine: idlehands pair <server-url> {code}");
+        }
+        Cmd::SetAdmin { user, off } => {
+            let state = idlehands_server::open_state(&cli.data, 90_000)?;
+            state.store.lock().unwrap().set_admin(&user, !off, now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
+            println!("{user} is {}an admin", if off { "no longer " } else { "now " });
+        }
+        Cmd::SetName { name } => {
+            let state = idlehands_server::open_state(&cli.data, 90_000)?;
+            state.store.lock().unwrap().set_team_name(&name).map_err(|e| anyhow::anyhow!(e.msg))?;
+            println!("team is now called {name}");
         }
         Cmd::SetLimit { user, max_running } => {
             let state = idlehands_server::open_state(&cli.data, 90_000)?;

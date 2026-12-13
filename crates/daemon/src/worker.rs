@@ -151,7 +151,30 @@ pub fn level_ready(cfg: &Config, runtime: &Option<String>) -> Result<(), String>
     }
 }
 
+/// Only one daemon per machine (the desktop app or `idlehands daemon`): two would
+/// heartbeat as the same device and fight over its jobs.
+pub struct DaemonLock(#[allow(dead_code)] std::fs::File);
+
+pub fn lock_daemon() -> Result<DaemonLock> {
+    std::fs::create_dir_all(config::home())?;
+    lock_file(&config::home().join("daemon.lock"))
+}
+
+fn lock_file(path: &Path) -> Result<DaemonLock> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a file descriptor we own; released when the File is dropped.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            anyhow::bail!("Idlehands is already running on this machine (the app or `idlehands daemon`). Quit the other one first.");
+        }
+    }
+    Ok(DaemonLock(f))
+}
+
 pub async fn run(cfg: Config) -> Result<()> {
+    let _lock = lock_daemon()?;
     let home = config::home();
     std::fs::create_dir_all(&home)?;
     let journal = Arc::new(Mutex::new(Journal::open(&home.join("journal.db"))?));
@@ -878,6 +901,18 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_one_daemon_can_hold_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("daemon.lock");
+        let first = lock_file(&p).unwrap();
+        let err = lock_file(&p).err().expect("second daemon refused");
+        assert!(err.to_string().contains("already running"));
+        drop(first);
+        assert!(lock_file(&p).is_ok(), "lock is released when the daemon stops");
+    }
+
     use super::*;
 
     fn launch(cmd: &str) -> Launch {

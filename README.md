@@ -12,7 +12,32 @@ your laptop ── idlehands (daemon + CLI + MCP + hooks) ──┐
 teammate laptop ── idlehands daemon (lends spare CPU) ───┘
 ```
 
-## Quick start
+## Desktop app (macOS)
+
+The easiest way in. Install `Idlehands.app`, open it, and either **Create a team** (this Mac hosts it) or
+**Join a team** (teams on the same Wi-Fi show up by themselves; type the invite code). After that it lives in
+the menu bar, starts at login, lends spare power automatically, and pauses with one click.
+
+- **Home**: this Mac's state and load, every teammate machine (free / owner busy / paused / offline), recent jobs.
+- **Send work** (⌘N): run a command or ask an agent, with your project folder, on any free machine or a chosen one.
+- **Jobs**: live output, the result, cancel, and *Apply changes to my folder* for agent results.
+- **Team**: people and their machines, invites (admins), team messages including STOP.
+- **Settings**: how much to keep for yourself, battery floor, safety level (Safe mode is set up with one
+  macOS password prompt), whose AI account jobs may use, Claude Code on/off, open at login, leave/end team.
+
+Quitting (menu bar, ⌘Q, logout) first hands borrowed jobs to other machines. The app binary is also the
+`idlehands` command, which is what Claude Code's tools and hooks call.
+
+```bash
+cd apps/desktop && npm ci
+npx tauri dev                                   # run it while developing
+npx tauri build --target universal-apple-darwin # Idlehands.app + .dmg (Apple silicon and Intel)
+```
+
+The build is not signed yet, so the first open on another Mac needs right-click → Open (or
+`xattr -dr com.apple.quarantine /Applications/Idlehands.app`). Signing and notarizing need an Apple Developer ID.
+
+## Command line (servers, CI, Linux)
 
 ```bash
 cargo build --release
@@ -53,16 +78,18 @@ that suggests `idlehands run` when a heavy command starts on an overloaded lapto
 
 ## Status
 
-Tested three ways:
+Tested four ways:
 
-- `cargo test`: 135 unit and HTTP-level tests (store rules, scheduler, guard, capacity, journal, sandbox
+- `cargo test --workspace`: 150 unit and HTTP-level tests (store rules, scheduler, guard, capacity, journal, sandbox
   wrappers, secrets, workspace safety, process runner, hooks, MCP, and a real coordinator driven over HTTP,
   including concurrent heartbeats from 10 machines that never double-assign a job).
 - `tests/e2e_mock.sh`: 46 end-to-end checks with mock `claude`, `docker`, `sudo` and `id`, so every path runs for
   real at no cost: agent jobs, guard inside agents, BYO-key login, agent handoff + resume, L1 and L2 sandboxes,
   cancel, once-only + crash + confirm, coordinator restart, load-based handoff, overload hook, missing secrets,
   per-person limits, 20k-line unicode output, leftover background processes, MCP, bad tokens, folder cleanup.
-- `tests/e2e.sh`: 24 checks with real daemons; `AGENT=1` adds a real Claude Code job.
+- `tests/e2e.sh`: 22 checks with real daemons; `AGENT=1` adds a real Claude Code job (24).
+- `tests/e2e_app.sh`: 15 checks on the packaged `Idlehands.app`: it hosts the team, is found over Bonjour,
+  runs a teammate's job in its built-in engine, refuses a second copy, and hands off before quitting.
 
 | Area | State |
 | --- | --- |
@@ -75,14 +102,16 @@ Tested three ways:
 | Firewall rules for the L2 user (pf / nftables); proxy is bypassable by a hostile process | Not yet |
 | Environment setup from devcontainer / Nix / mise, warm caches | Not yet (warm repos are only advertised) |
 | Requester login link flow (today: `profile-login` run on the lending machine) | Not yet |
-| launchd / systemd service install, Tauri tray app, web dashboard, roles | Not yet |
-| Windows | Not yet (unix process groups and `kill` are used) |
+| macOS desktop app: onboarding, Bonjour discovery, menu bar, notifications, open at login, team admin + invites | Done |
+| Desktop app on Windows / Linux, code signing, auto-update, hosted (cloud) team server | Not yet |
+| Windows engine | Not yet (unix process groups and `kill` are used) |
 
 ## Layout
 
 ```
 crates/proto    wire types shared by both sides
 crates/server   idlehands-server: store.rs (rules, SQLite), scheduler.rs (placement, fairness), api.rs (axum)
-crates/daemon   idlehands: worker, guard, capacity, journal, sandbox, proxy, secrets, workspace, executor, mcp, hook
-tests/e2e.sh    end-to-end run on one machine
+crates/daemon   idlehands: worker, guard, capacity, journal, sandbox, proxy, secrets, workspace, executor, mcp, hook, cli, setup
+apps/desktop    Idlehands.app: Tauri (Rust core.rs, discovery.rs, app.rs) + React UI (src/)
+tests/          e2e.sh, e2e_mock.sh, e2e_app.sh
 ```

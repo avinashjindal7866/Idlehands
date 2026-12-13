@@ -31,3 +31,26 @@ pub fn spawn_sweeper(state: api::Shared, every: Duration) {
         }
     });
 }
+
+/// A running coordinator (used by the desktop app to host a team).
+pub struct Running {
+    pub state: api::Shared,
+    pub addr: std::net::SocketAddr,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// Open `data_dir` and serve the API on `listen` (e.g. "0.0.0.0:8787"; port 0 picks one).
+pub async fn start(data_dir: &Path, listen: &str, offline_ms: u64) -> anyhow::Result<Running> {
+    let state = open_state(data_dir, offline_ms)?;
+    state.store.lock().unwrap_or_else(|p| p.into_inner()).startup_grace(idlehands_proto::now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
+    spawn_sweeper(state.clone(), Duration::from_secs(5));
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let addr = listener.local_addr()?;
+    let app = api::router(state.clone());
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("coordinator stopped: {e}");
+        }
+    });
+    Ok(Running { state, addr, task })
+}

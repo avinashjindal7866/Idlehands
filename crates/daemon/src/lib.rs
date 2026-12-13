@@ -1,5 +1,6 @@
 //! Idlehands daemon library: everything the `idlehands` binary uses.
 pub mod capacity;
+pub mod cli;
 pub mod client;
 pub mod config;
 pub mod executor;
@@ -10,6 +11,7 @@ pub mod mcp;
 pub mod proxy;
 pub mod sandbox;
 pub mod secrets;
+pub mod setup;
 pub mod submit;
 pub mod telemetry;
 pub mod worker;

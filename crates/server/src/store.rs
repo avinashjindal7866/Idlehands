@@ -43,6 +43,20 @@ pub struct Device {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TeamInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Member {
+    pub name: String,
+    pub admin: bool,
+    pub machines: usize,
+    pub online: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Paired {
     pub device_id: String,
@@ -206,6 +220,7 @@ CREATE TABLE IF NOT EXISTS secret_requests(
   PRIMARY KEY(job_id, epoch));
 CREATE TABLE IF NOT EXISTS host_usage(
   device_id TEXT NOT NULL, day INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(device_id, day));
+CREATE TABLE IF NOT EXISTS team(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs(
   id TEXT PRIMARY KEY, size INTEGER NOT NULL, owner TEXT NOT NULL, created_ms INTEGER NOT NULL);
 "#;
@@ -221,7 +236,70 @@ impl Store {
 
     fn init(conn: Connection) -> R<Self> {
         conn.execute_batch(SCHEMA)?;
+        // Older databases: users gained an `admin` flag.
+        let has_admin: bool = conn.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name='admin'")?.exists([])?;
+        if !has_admin {
+            conn.execute_batch("ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Self { conn, offline_ms: 90_000, default_limit: 3 })
+    }
+
+    // ---------- team ----------
+
+    /// The team's stable id and display name (the id is created on first use).
+    pub fn team(&self) -> R<TeamInfo> {
+        let get = |k: &str| -> R<Option<String>> {
+            Ok(self.conn.query_row("SELECT value FROM team WHERE key=?1", params![k], |r| r.get(0)).optional()?)
+        };
+        let id = match get("id")? {
+            Some(id) => id,
+            None => {
+                let id = format!("team-{}", rand_token(10).to_lowercase());
+                self.conn.execute("INSERT OR IGNORE INTO team(key, value) VALUES ('id', ?1)", params![id])?;
+                get("id")?.unwrap_or(id)
+            }
+        };
+        Ok(TeamInfo { id, name: get("name")?.unwrap_or_else(|| "My team".into()) })
+    }
+
+    pub fn set_team_name(&self, name: &str) -> R<()> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err(ApiErr::new(400, "team name must be 1-60 characters"));
+        }
+        self.conn.execute("INSERT INTO team(key, value) VALUES ('name', ?1) ON CONFLICT(key) DO UPDATE SET value=?1", params![name])?;
+        Ok(())
+    }
+
+    pub fn set_admin(&self, user: &str, admin: bool, now: u64) -> R<()> {
+        self.ensure_user(user, now)?;
+        self.conn.execute("UPDATE users SET admin=?2 WHERE name=?1", params![user, admin as i64])?;
+        Ok(())
+    }
+
+    pub fn is_admin(&self, user: &str) -> R<bool> {
+        Ok(self.conn.query_row("SELECT admin FROM users WHERE name=?1", params![user], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) != 0)
+    }
+
+    /// People on the team with their machine counts.
+    pub fn members(&self, now: u64) -> R<Vec<Member>> {
+        let mut st = self.conn.prepare(
+            "SELECT u.name, u.admin, COUNT(d.id), COALESCE(SUM(CASE WHEN d.last_seen_ms >= ?1 THEN 1 ELSE 0 END), 0)
+             FROM users u LEFT JOIN devices d ON d.user = u.name GROUP BY u.name ORDER BY u.admin DESC, u.name",
+        )?;
+        let cutoff = now.saturating_sub(self.offline_ms) as i64;
+        let rows = st.query_map(params![cutoff], |r| {
+            Ok(Member { name: r.get(0)?, admin: r.get::<_, i64>(1)? != 0, machines: r.get::<_, i64>(2)? as usize, online: r.get::<_, i64>(3)? as usize })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// An admin invites someone (new or existing) to pair a machine.
+    pub fn invite_by(&self, inviter: &str, user: &str, ttl_ms: u64, now: u64) -> R<String> {
+        if !self.is_admin(inviter)? {
+            return Err(ApiErr::new(403, "only team admins can invite people"));
+        }
+        self.create_invite(user, ttl_ms, now)
     }
 
     /// After a coordinator restart, give every machine a fresh heartbeat window
@@ -1199,6 +1277,37 @@ mod tests {
     }
 
     #[test]
+    fn team_has_stable_id_name_admins_and_members() {
+        let s = Store::open_in_memory().unwrap();
+        let t = s.team().unwrap();
+        assert!(t.id.starts_with("team-"));
+        assert_eq!(s.team().unwrap().id, t.id, "id is stable");
+        assert_eq!(t.name, "My team");
+        s.set_team_name("Payments squad").unwrap();
+        assert_eq!(s.team().unwrap().name, "Payments squad");
+        assert!(s.set_team_name("  ").is_err());
+
+        s.set_admin("avinash", true, 0).unwrap();
+        let code = s.invite_by("avinash", "rahul", 60_000, 0).unwrap();
+        assert_eq!(s.invite_by("rahul", "priya", 60_000, 0).unwrap_err().status, 403, "members cannot invite");
+        s.pair(&code, "rahul-mac", KEY, 1).unwrap();
+        let m = s.members(1).unwrap();
+        assert_eq!(m[0], Member { name: "avinash".into(), admin: true, machines: 0, online: 0 });
+        assert_eq!(m[1].name, "rahul");
+        assert_eq!(m[1].machines, 1);
+    }
+
+    #[test]
+    fn old_databases_gain_the_admin_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE users(name TEXT PRIMARY KEY, max_running INTEGER, created_ms INTEGER NOT NULL); INSERT INTO users VALUES ('a', NULL, 0);").unwrap();
+        let s = Store::init(conn).unwrap();
+        assert!(!s.is_admin("a").unwrap());
+        s.set_admin("a", true, 0).unwrap();
+        assert!(s.is_admin("a").unwrap());
+    }
+
+    #[test]
     fn invite_codes_are_single_use_and_expire() {
         let s = Store::open_in_memory().unwrap();
         let code = s.create_invite("avinash", 1000, 0).unwrap();
@@ -1263,7 +1372,7 @@ mod tests {
         let id = s.submit(&me, cmd_spec(), 10).unwrap();
         hb(&s, &mate, 20, vec![]);
         let e = ev(&id, 1, 1, EventKind::Progress { text: "x".into() });
-        assert_eq!(s.post_events(&mate, &id, 1, &[e.clone()], 30).unwrap().accepted, 1);
+        assert_eq!(s.post_events(&mate, &id, 1, std::slice::from_ref(&e), 30).unwrap().accepted, 1);
         assert_eq!(s.post_events(&mate, &id, 1, &[e], 31).unwrap().accepted, 0);
     }
 
