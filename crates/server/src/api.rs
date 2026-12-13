@@ -58,7 +58,7 @@ fn auth_read(s: &Shared, h: &HeaderMap) -> Result<Device, ApiError> {
     }
     match st.auth_web(token, now_ms())? {
         Some(user) => Ok(Device { id: "web".into(), user, name: "web dashboard".into() }),
-        None => Err(ApiErr::new(401, "unknown or expired token").into()),
+        None => Err(ApiErr::new(401, "unknown device token (or an expired dashboard link)").into()),
     }
 }
 
