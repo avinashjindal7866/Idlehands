@@ -72,3 +72,24 @@ jobs:
       - run: cd apps/desktop && npx tauri build --bundles deb,appimage
       - run: git config --global user.email ci@example.com && git config --global user.name ci
       - run: tests/e2e_app.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: git config --global user.email ci@example.com; git config --global user.name ci
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: apps/desktop
+      - run: npm run build
+        working-directory: apps/desktop
+      - run: cargo test -p idlehands-desktop
+      - run: npx tauri build --bundles nsis,msi
+        working-directory: apps/desktop

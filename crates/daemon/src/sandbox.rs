@@ -41,6 +41,8 @@ pub const NICE: &str = "15";
 
 pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
     match level {
+        // Windows: low priority is set when the process starts (platform::ProcessGroup).
+        AccessLevel::L3 if cfg!(windows) => Launch { inherit_env: true, ..inner },
         AccessLevel::L3 => {
             let mut args = vec!["-n".to_string(), NICE.to_string(), inner.program.clone()];
             args.extend(inner.args.iter().cloned());
@@ -114,7 +116,7 @@ pub fn detect_runtime() -> Option<String> {
 
 pub fn which(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(bin)).find(|p| p.is_file())
+    crate::platform::find_in(&std::env::split_paths(&path).collect::<Vec<_>>(), bin)
 }
 
 /// Is `prog` available to jobs at this level? (L2 runs with a fixed PATH; a
@@ -159,6 +161,9 @@ pub fn l2_user_exists(user: &str) -> bool {
 /// Commands an admin runs once to create the hidden L2 user (printed by `idlehands setup-l2`).
 pub fn l2_setup_commands(user: &str, work_root: &Path, owner: &str) -> Vec<String> {
     let w = work_root.display();
+    if cfg!(windows) {
+        return vec![];
+    }
     if cfg!(target_os = "macos") {
         vec![
             // Its own group, not `staff`: home folders are readable by staff, and the
@@ -244,6 +249,7 @@ mod tests {
         assert!(!l.inherit_env);
     }
 
+    #[cfg(unix)]
     #[test]
     fn l1_uses_container_with_no_network_and_dropped_caps() {
         let l = wrap(AccessLevel::L1, inner(), &opts());
@@ -268,6 +274,7 @@ mod tests {
         assert!(wrap(AccessLevel::L1, inner(), &o).args.join(" ").contains("--network bridge"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn setup_commands_mention_user() {
         let cmds = l2_setup_commands("idlehands", Path::new("/Users/Shared/idlehands"), "avinash");

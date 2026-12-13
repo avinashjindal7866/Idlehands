@@ -294,6 +294,7 @@ mod tests {
         assert_eq!(wrap_command(&plan(d.path(), &all, true, false), "make it"), "nix-shell --run 'make it'");
     }
 
+    #[cfg(unix)]
     #[test]
     fn devcontainer_image_and_setup_apply_in_containers() {
         let d = dir(&[(".devcontainer/devcontainer.json", r#"{
@@ -327,6 +328,7 @@ mod tests {
         assert_eq!(split_cd("cd 'x'; rm"), (None, "cd 'x'; rm"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn agents_start_inside_the_tool_environment() {
         let args = vec!["-p".to_string(), "fix it".to_string()];
@@ -334,6 +336,7 @@ mod tests {
         assert_eq!(wrap_launch(&Wrap::NixShell, "claude", &args).1, vec!["--run".to_string(), "'claude' '-p' 'fix it'".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failing_step_stops_the_job() {
         let p = Plan { steps: vec!["true; false".into()], ..Default::default() };
@@ -344,6 +347,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("RAN"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn caches_are_per_person_and_named_safely() {
         let root = Path::new("/w");

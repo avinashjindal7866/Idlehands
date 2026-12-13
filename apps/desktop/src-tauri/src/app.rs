@@ -168,7 +168,7 @@ fn set_autostart(app: AppHandle, on: bool) -> Res<()> {
 
 #[tauri::command]
 fn open_path(path: String) -> Res<()> {
-    std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(path).spawn().map_err(|x| x.to_string())?;
+    idlehands::platform::open(&path).map_err(|x| x.to_string())?;
     Ok(())
 }
 
@@ -259,7 +259,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Quit without dropping teammates' work: the engine hands borrowed jobs to
-/// other machines (it listens for SIGTERM), then the process exits. A fallback
+/// other machines, then the process exits. A fallback
 /// timer quits anyway if that takes too long.
 fn request_quit(app: &AppHandle) {
     let running = app.try_state::<Arc<Core>>().is_some_and(|c| c.engine_running());
@@ -267,11 +267,8 @@ fn request_quit(app: &AppHandle) {
         app.exit(0);
         return;
     }
-    #[cfg(unix)]
-    // SAFETY: raising a signal in our own process; the engine's handler receives it.
-    unsafe {
-        libc::raise(libc::SIGTERM);
-    }
+    // The engine hands borrowed jobs to other machines, then the process exits.
+    idlehands::worker::request_shutdown();
     let app = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;

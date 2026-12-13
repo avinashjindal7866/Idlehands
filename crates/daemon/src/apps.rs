@@ -142,6 +142,7 @@ mod tests {
         assert!(detect(&probe(d.path())).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn android_emulator_needs_sdk_emulator_and_a_virtual_device() {
         let d = tempfile::tempdir().unwrap();
@@ -156,6 +157,7 @@ mod tests {
         assert_eq!(detect(&p), vec!["android-emulator", "android-sdk"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn android_home_and_avd_home_are_honoured() {
         let d = tempfile::tempdir().unwrap();
@@ -169,6 +171,7 @@ mod tests {
         assert_eq!(detect(&p), vec!["android-emulator", "android-sdk"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn studio_xcode_simulator_and_tools() {
         let d = tempfile::tempdir().unwrap();
@@ -181,6 +184,7 @@ mod tests {
         assert_eq!(detect(&p), vec!["android-studio", "docker", "ios-simulator", "node", "python", "rust", "xcode"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_studio_locations() {
         let d = tempfile::tempdir().unwrap();

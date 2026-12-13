@@ -10,6 +10,7 @@ pub mod guard;
 pub mod hook;
 pub mod journal;
 pub mod mcp;
+pub mod platform;
 pub mod proxy;
 pub mod sandbox;
 pub mod secrets;

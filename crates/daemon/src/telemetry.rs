@@ -98,6 +98,12 @@ pub fn parse_meminfo(s: &str) -> Option<f32> {
 }
 
 fn battery() -> Option<(bool, Option<f32>)> {
+    #[cfg(windows)]
+    {
+        let (pct, on_battery) = crate::platform::battery();
+        return pct.map(|p| (on_battery, Some(p)));
+    }
+    #[allow(unreachable_code)]
     if cfg!(target_os = "macos") {
         Some(parse_pmset_batt(&run("pmset", &["-g", "batt"])?))
     } else if cfg!(target_os = "linux") {
@@ -122,6 +128,9 @@ pub fn parse_pmset_batt(s: &str) -> (bool, Option<f32>) {
 /// Seconds since the owner last touched keyboard or mouse.
 /// Machines with no way to tell (servers) report a large value: no owner present.
 pub fn owner_idle_secs() -> u64 {
+    #[cfg(windows)]
+    return crate::platform::idle_secs();
+    #[allow(unreachable_code)]
     if cfg!(target_os = "macos") {
         run("ioreg", &["-c", "IOHIDSystem", "-d", "4"]).and_then(|s| parse_hid_idle(&s)).unwrap_or(0)
     } else {

@@ -50,13 +50,39 @@ fn run(program: &str, args: &[&str]) -> Result<std::process::Output> {
     std::process::Command::new(program).args(args).output().with_context(|| format!("cannot run {program}"))
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { libc::getuid() }
 }
 
+#[cfg(not(unix))]
+fn uid() -> u32 {
+    0
+}
+
+/// Task Scheduler entry that starts the daemon at logon (Windows).
+pub const TASK: &str = "Idlehands daemon";
+
+/// The command the logon task runs (Windows).
+pub fn task_command(exe: &Path, idlehands_home: Option<&Path>) -> String {
+    match idlehands_home {
+        Some(h) => format!("cmd /C \"set \"IDLEHANDS_HOME={}\" && \"{}\" daemon\"", h.display(), exe.display()),
+        None => format!("\"{}\" daemon", exe.display()),
+    }
+}
+
 pub fn install(exe: &Path) -> Result<String> {
     let ih_home = std::env::var_os("IDLEHANDS_HOME").map(PathBuf::from);
+    if cfg!(windows) {
+        let tr = task_command(exe, ih_home.as_deref());
+        let out = run("schtasks", &["/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", TASK, "/TR", &tr])?;
+        if !out.status.success() {
+            bail!("schtasks failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let _ = run("schtasks", &["/Run", "/TN", TASK]);
+        return Ok(format!("Installed the logon task \"{TASK}\" and started it."));
+    }
     if cfg!(target_os = "macos") {
         let log = crate::config::home().join("logs/daemon.log");
         std::fs::create_dir_all(log.parent().context("log dir")?)?;
@@ -91,6 +117,11 @@ pub fn install(exe: &Path) -> Result<String> {
 }
 
 pub fn uninstall() -> Result<String> {
+    if cfg!(windows) {
+        let _ = run("schtasks", &["/End", "/TN", TASK]);
+        let _ = run("schtasks", &["/Delete", "/F", "/TN", TASK]);
+        return Ok("Stopped and removed the logon task.".into());
+    }
     if cfg!(target_os = "macos") {
         let _ = run("launchctl", &["bootout", &format!("gui/{}/{LABEL}", uid())]);
         let _ = std::fs::remove_file(agent_path());
@@ -104,7 +135,10 @@ pub fn uninstall() -> Result<String> {
 }
 
 pub fn status() -> Result<bool> {
-    Ok(if cfg!(target_os = "macos") {
+    Ok(if cfg!(windows) {
+        let out = run("schtasks", &["/Query", "/TN", TASK, "/FO", "LIST"])?;
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Running")
+    } else if cfg!(target_os = "macos") {
         run("launchctl", &["print", &format!("gui/{}/{LABEL}", uid())])?.status.success()
     } else {
         run("systemctl", &["--user", "is-active", "--quiet", "idlehands.service"])?.status.success()
@@ -115,6 +149,7 @@ pub fn status() -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn launch_agent_is_valid_and_escaped() {
         let p = launch_agent(Path::new("/Apps/Idle & hands.app/idlehands"), Some(Path::new("/Users/a/.ih<x>")), Path::new("/tmp/d.log"));
@@ -129,6 +164,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_logon_task_quotes_paths() {
+        assert_eq!(task_command(Path::new(r"C:\Program Files\Idlehands\idlehands.exe"), None), r#""C:\Program Files\Idlehands\idlehands.exe" daemon"#);
+        assert!(task_command(Path::new("x.exe"), Some(Path::new(r"C:\ih"))).contains(r#"set "IDLEHANDS_HOME=C:\ih""#));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn systemd_unit_runs_the_daemon_with_login_env() {
         let u = systemd_unit(Path::new("/opt/idle hands/idlehands"), None);

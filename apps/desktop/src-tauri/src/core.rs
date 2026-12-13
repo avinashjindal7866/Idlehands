@@ -824,6 +824,7 @@ mod tests {
     use super::*;
     use idlehands_proto::Telemetry;
 
+    #[cfg(unix)]
     #[test]
     fn settings_round_trip_and_validation() {
         let mut cfg: Config = serde_json::from_value(json!({
@@ -849,6 +850,7 @@ mod tests {
         assert_eq!(Settings::from_config(&cfg).host_account_users, vec!["rahul".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn lending_reason_explains_in_plain_words() {
         let cfg: Config = serde_json::from_value(json!({
@@ -883,6 +885,7 @@ mod tests {
         assert_eq!((l[3].kind, l[3].text.as_str()), ("tool", "Bash npm test"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn admin_script_runs_without_sudo_and_escapes_for_applescript() {
         let s = l2_admin_script(&["sudo mkdir -p /x".into(), "echo 'a ALL=(b) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/idlehands".into()]);

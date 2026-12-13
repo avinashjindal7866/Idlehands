@@ -72,6 +72,10 @@ pub fn login_shell_env(shell: &Path, timeout: std::time::Duration) -> Option<Vec
 
 /// Apply the login shell's environment to this process. Call before any thread starts.
 pub fn adopt_login_env() -> bool {
+    // Windows apps get the user's environment from the system already.
+    if cfg!(windows) {
+        return false;
+    }
     let shell = std::env::var_os("SHELL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }));
     let Some(vars) = login_shell_env(&shell, std::time::Duration::from_secs(10)) else { return false };
     for (k, v) in vars {
@@ -83,13 +87,7 @@ pub fn adopt_login_env() -> bool {
 
 /// This machine's short name ("Avinashs-MacBook-Air").
 pub fn hostname() -> String {
-    std::process::Command::new("hostname")
-        .arg("-s")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "machine".into())
+    crate::platform::hostname()
 }
 
 /// Trade a one-time code for this machine's own token and save the config.
@@ -149,7 +147,9 @@ pub fn with_hooks(mut s: Value, exe: Option<&str>) -> Result<Value> {
         let arr = list.as_array_mut().context("hook list")?;
         arr.retain(|g| !is_our_hook(g));
         if let Some(exe) = exe {
-            let mut group = json!({ "hooks": [{ "type": "command", "command": format!("'{exe}' hook {mode}"), "timeout": 5 }] });
+            // Double quotes work in both cmd and bash (Windows); single quotes elsewhere.
+            let command = if cfg!(windows) { format!("\"{exe}\" hook {mode}") } else { format!("'{exe}' hook {mode}") };
+            let mut group = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] });
             if let Some(m) = matcher {
                 group["matcher"] = json!(m);
             }
@@ -227,6 +227,7 @@ mod tests {
         p
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_the_login_shell_environment() {
         let d = tempfile::tempdir().unwrap();
@@ -252,6 +253,7 @@ mod tests {
         assert!(path.split(':').count() > 4, "more than the bare /usr/bin:/bin:/usr/sbin:/sbin");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_hanging_or_broken_shell_profile_does_not_block_startup() {
         let d = tempfile::tempdir().unwrap();

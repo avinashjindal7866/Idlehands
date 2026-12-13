@@ -78,8 +78,13 @@ pub fn moved_to(found: &[FoundTeam], team_id: &str, current: &str) -> Option<Str
 
 /// This machine's short name.
 pub fn hostname() -> String {
+    if let Ok(n) = std::env::var("COMPUTERNAME") {
+        if cfg!(windows) && !n.is_empty() {
+            return n.to_lowercase();
+        }
+    }
     std::process::Command::new("hostname")
-        .arg("-s")
+        .args(if cfg!(windows) { &[][..] } else { &["-s"][..] })
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

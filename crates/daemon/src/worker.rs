@@ -188,6 +188,9 @@ pub fn build_manifest(cfg: &Config, clis: &[CliInfo], apps: &[String]) -> Manife
 
 /// Is the configured access level actually usable on this machine?
 pub fn level_ready(cfg: &Config, runtime: &Option<String>) -> Result<(), String> {
+    if cfg!(windows) && cfg.sharing.level == AccessLevel::L2 {
+        return Err("Safe mode (separate hidden user) is not available on Windows yet; choose Full access for your own machines or Container with Docker".into());
+    }
     match cfg.sharing.level {
         AccessLevel::L3 => Ok(()),
         AccessLevel::L2 if sandbox::l2_user_exists(&cfg.sharing.l2_user) => {
@@ -214,19 +217,14 @@ pub fn lock_daemon() -> Result<DaemonLock> {
 
 fn lock_file(path: &Path) -> Result<DaemonLock> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // A process being started holds a copy of our files for a moment (between
-        // fork and exec), so a lock just released can look taken: retry briefly.
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        // SAFETY: flock on a file descriptor we own; released when the File is dropped.
-        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if Instant::now() >= deadline {
-                anyhow::bail!("Idlehands is already running on this machine (the app or `idlehands daemon`). Quit the other one first.");
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    // A process being started holds a copy of our files for a moment (between
+    // fork and exec), so a lock just released can look taken: retry briefly.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !crate::platform::try_lock(&f) {
+        if Instant::now() >= deadline {
+            anyhow::bail!("Idlehands is already running on this machine (the app or `idlehands daemon`). Quit the other one first.");
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(DaemonLock(f))
 }
@@ -443,6 +441,15 @@ pub async fn run(mut cfg: Config) -> Result<()> {
     }
 }
 
+/// Ask a running engine (in this process) to hand its jobs off and stop, as a
+/// SIGTERM would; used by the desktop app on every OS.
+pub fn request_shutdown() {
+    SHUTDOWN.notify_waiters();
+    SHUTDOWN.notify_one();
+}
+
+static SHUTDOWN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -450,11 +457,15 @@ async fn shutdown_signal() {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
+            _ = SHUTDOWN.notified() => {}
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = SHUTDOWN.notified() => {}
+        }
     }
 }
 
@@ -501,6 +512,9 @@ fn as_job_user(cfg: &Config, program: &str, args: &[&str]) -> std::process::Comm
 
 /// Every process carrying `marker` in its environment, run as the job user.
 fn marked_pids(cfg: &Config, marker: &str) -> Vec<u32> {
+    if cfg!(windows) {
+        return vec![];
+    }
     let me = std::process::id();
     let out = if cfg!(target_os = "macos") {
         let user = if cfg.sharing.level == AccessLevel::L2 { cfg.sharing.l2_user.clone() } else { std::env::var("USER").unwrap_or_default() };
@@ -545,8 +559,14 @@ fn session_members(sids: &[u32]) -> Vec<u32> {
     if sids.is_empty() {
         return vec![];
     }
+    // Windows: a job's processes live in its Job Object instead (see platform.rs).
+    #[cfg(not(unix))]
+    return vec![];
+    #[cfg(unix)]
     let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid="]).output() else { return vec![] };
+    #[cfg(unix)]
     let me = std::process::id();
+    #[cfg(unix)]
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .filter_map(|p| p.parse::<u32>().ok())
@@ -593,6 +613,12 @@ fn read_sessions(dirs: &JobDirs) -> Vec<u32> {
 /// True only when the L2 user really is another, unprivileged account. Guards
 /// `kill -1` (every process of that user): run as ourselves or root it would
 /// take down the owner's session or the whole machine.
+#[cfg(not(unix))]
+fn l2_is_separate_user(_: &Config) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn l2_is_separate_user(cfg: &Config) -> bool {
     let Ok(out) = as_job_user(cfg, "/usr/bin/id", &["-u"]).output() else { return false };
     let Ok(uid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() else { return false };
@@ -650,20 +676,6 @@ pub fn cleanup_after_crash(cfg: &Config, runtime: &Option<String>, work_root: &P
     }
 }
 
-fn kill_group(pid: u32) {
-    let kill = move |sig: &str| {
-        let _ = std::process::Command::new("kill")
-            .args([sig, &format!("-{pid}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    };
-    kill("-TERM");
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
-        kill("-KILL");
-    });
-}
 
 enum Exit {
     Code(Option<i32>),
@@ -709,21 +721,13 @@ async fn run_process(
     for (k, v) in &l.env {
         cmd.env(k, v);
     }
-    // Its own session (and process group): everything the job starts stays in
-    // it even after re-parenting or new process groups, so it can all be stopped.
-    #[cfg(unix)]
-    // SAFETY: setsid is async-signal-safe and only affects the child.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    // Its own group (a session on Unix, a Job Object on Windows): everything the
+    // job starts stays in it, even after re-parenting, so it can all be stopped.
+    crate::platform::ProcessGroup::prepare(&mut cmd);
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("cannot start {}", l.program))?;
-    let pid = child.id().unwrap_or(0);
+    let group = crate::platform::ProcessGroup::adopt(&child);
+    let pid = group.pid;
     if let Some(f) = &l.session_file {
         if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = std::io::Write::write_all(&mut fh, format!("{pid}\n").as_bytes());
@@ -757,7 +761,7 @@ async fn run_process(
         if let Some(code) = exited {
             if !outputs_open || tokio::time::Instant::now() >= drain_until {
                 // Main process is done; clean up anything it left running.
-                kill_group(pid);
+                group.kill();
                 return Ok(Exit::Code(code));
             }
         }
@@ -774,13 +778,13 @@ async fn run_process(
                 }
                 let reason = stop.borrow().clone();
                 if let Some(r) = reason {
-                    kill_group(pid);
+                    group.kill();
                     let _ = child.wait().await;
                     return Ok(Exit::Stopped(r));
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                kill_group(pid);
+                group.kill();
                 let _ = child.wait().await;
                 return Ok(Exit::TimedOut);
             }
@@ -1126,9 +1130,10 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 (Some(sub), rest) => format!("cd '{}' && {}", sub.replace('\'', r"'\''"), envsetup::wrap_command(&setup, rest)),
                 (None, rest) => envsetup::wrap_command(&setup, rest),
             };
+            let (sh, flag) = crate::platform::shell();
             let inner = Launch {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), prepared],
+                program: sh,
+                args: vec![flag.into(), prepared],
                 env,
                 cwd: dir.clone(),
                 home: Some(dirs.meta.join("home")),
@@ -1222,9 +1227,10 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
             let (program, args, mode) = executor::agent_command(cli, &full, &settings, &ctx.cfg.sharing.allowed_tools)?;
             if !setup.steps.is_empty() {
                 let steps = envsetup::Plan { steps: setup.steps.clone(), ..Default::default() };
+                let (sh, flag) = crate::platform::shell();
                 let prep = Launch {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), envsetup::wrap_command(&steps, "true")],
+                    program: sh,
+                    args: vec![flag.into(), envsetup::wrap_command(&steps, "true")],
                     env: env.clone(),
                     cwd: dir.clone(),
                     home: Some(dirs.meta.join("home")),
@@ -1402,6 +1408,7 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
     #[test]
     fn never_kills_everything_when_the_l2_user_is_really_us() {
         // A sudo that runs commands as ourselves (like the test mock) must not
@@ -1443,6 +1450,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_marked_pids_by_exact_token() {
         let ps = "  101 sleep 60 PATH=/bin IDLEHANDS_JOB_ID=job-abc HOME=/x\n  102 sleep 60 IDLEHANDS_JOB_ID=job-abcd\n  103 vim notes IDLEHANDS_JOB_ID=job-abc\n bad line\n";
@@ -1450,6 +1458,7 @@ mod tests {
         assert!(pids_with_marker("", "IDLEHANDS_JOB_ID=job-abc").is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn processes_a_job_left_behind_are_stopped_by_session() {
         use std::os::unix::process::CommandExt;
@@ -1476,6 +1485,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn processes_that_left_the_session_are_found_by_job_marker() {
         let cfg = test_cfg();
@@ -1489,6 +1499,7 @@ mod tests {
         assert!(marked_pids(&cfg, &marker).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn job_processes_do_not_inherit_the_daemon_lock() {
         // If a job outlived a crashed daemon and held its lock, the daemon could not restart.
@@ -1507,6 +1518,7 @@ mod tests {
         let _ = std_child.wait();
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_one_daemon_can_hold_the_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -1524,6 +1536,7 @@ mod tests {
         Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true, session_file: None }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_process_streams_lines_and_exit_code() {
         let (_tx, mut rx) = watch::channel(None);
@@ -1537,6 +1550,7 @@ mod tests {
         assert!(lines.contains(&("stderr".to_string(), "err".to_string())));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_process_stops_on_signal_and_kills_children() {
         let (tx, mut rx) = watch::channel(None);
@@ -1552,6 +1566,7 @@ mod tests {
         assert!(!marker.exists(), "background child was killed with the process group");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_process_times_out() {
         let (_tx, mut rx) = watch::channel(None);
@@ -1563,6 +1578,7 @@ mod tests {
         Arc::new(Mutex::new(Default::default()))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_process_does_not_keep_the_job_alive() {
         let (_tx, mut rx) = watch::channel(None);
@@ -1576,6 +1592,7 @@ mod tests {
         assert_eq!(lines, vec!["started".to_string()]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn closed_stop_channel_does_not_spin() {
         let (tx, mut rx) = watch::channel(None);
@@ -1584,6 +1601,7 @@ mod tests {
         assert!(matches!(exit, Exit::Code(Some(0))));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_pids_tracked_while_running() {
         let (_tx, mut rx) = watch::channel(None);
@@ -1596,6 +1614,7 @@ mod tests {
         assert!(p.lock().unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn job_dirs_keep_private_state_outside_the_workspace() {
         let d = JobDirs::new(Path::new("/w"), "job-1");
@@ -1644,6 +1663,7 @@ mod tests {
         assert_eq!(tail("ab", 3), "ab");
     }
 
+    #[cfg(unix)]
     #[test]
     fn level_readiness() {
         let mut cfg: Config = serde_json::from_str(

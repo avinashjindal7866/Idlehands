@@ -306,6 +306,7 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_includes_untracked_but_respects_gitignore() {
         let r = repo();
@@ -322,6 +323,7 @@ mod tests {
         assert!(!out.path().join(".env").exists(), ".env never leaves the machine in a snapshot");
     }
 
+    #[cfg(unix)]
     #[test]
     fn collect_brings_back_ignored_build_outputs_but_never_escapes() {
         let r = repo();
@@ -343,6 +345,7 @@ mod tests {
         assert_eq!(collect_matches(p, &["*.apk".to_string()]), Vec::<String>::new(), "* stays in one folder");
     }
 
+    #[cfg(unix)]
     #[test]
     fn huge_files_are_left_out_and_reported() {
         let r = repo();
@@ -353,6 +356,7 @@ mod tests {
         assert!(bytes.len() < 1_000_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tracked_job_folder_returns_only_what_the_job_made() {
         let d = tempfile::tempdir().unwrap();
@@ -371,6 +375,7 @@ mod tests {
         assert!(!out.path().join("node_modules").exists(), "dependency folders stay behind");
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_inside_the_project_still_ride_along() {
         let r = repo();
@@ -386,6 +391,7 @@ mod tests {
         out.stdout
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_path_traversal_and_escaping_symlinks() {
         let d = tempfile::tempdir().unwrap();
@@ -415,6 +421,7 @@ mod tests {
         assert!(extract(b"not a tarball", out.path()).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_handles_spaces_unicode_and_nested_dirs() {
         let r = repo();
@@ -432,6 +439,7 @@ mod tests {
         assert!(snapshot(d.path()).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn checkpoint_does_not_move_head_and_restores_elsewhere() {
         let r = repo();
@@ -453,6 +461,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dest.join("b.txt")).unwrap(), "new");
     }
 
+    #[cfg(unix)]
     #[test]
     fn result_branch_pushed_only_when_changed() {
         let origin = repo();

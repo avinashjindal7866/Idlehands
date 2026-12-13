@@ -464,7 +464,7 @@ async fn real_main(cli: Cli) -> Result<()> {
             let url = format!("{}/dashboard#t={}", cfg.server.trim_end_matches('/'), v["token"].as_str().unwrap_or(""));
             println!("{url}\n(read-only; works for 12 hours; anyone with the link can see the team, so share it carefully)");
             if !print {
-                let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url).status();
+                let _ = crate::platform::open(&url);
             }
         }
         Cmd::Audit { limit } => {
