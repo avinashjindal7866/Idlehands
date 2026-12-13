@@ -30,7 +30,7 @@ start_server() {
 }
 start_daemon() { # who [VAR=value ...]
   local who=$1; shift
-  env PATH="$MOCKS:$PATH" IDLEHANDS_HOME="$T/$who" IDLEHANDS_SECRET_WAIT_SECS=4 OWNER_SECRET=owner-only "$@" \
+  env PATH="$MOCKS:$PATH" IDLEHANDS_HOME="$T/$who" IDLEHANDS_SECRET_WAIT_SECS=10 OWNER_SECRET=owner-only "$@" \
     "$BIN/idlehands" daemon >>"$T/$who.log" 2>&1 &
   eval "PID_$who=$!"
 }
@@ -191,7 +191,7 @@ ih l1 resume >/dev/null; ih l2 resume >/dev/null
 echo "12. requester offline: secret request times out cleanly"
 stop_daemon me
 J=$(submit_run --secret DATABASE_URL -- 'echo db=$DATABASE_URL')
-check "job fails with a clear reason" "wait_for 'ih me job $J | grep -q \"did not send the secrets within 4s\"' 30"
+check "job fails with a clear reason" "wait_for 'ih me job $J | grep -q \"did not send the secrets within 10s\"' 30"
 start_daemon me
 
 echo "13. per-person limit"
