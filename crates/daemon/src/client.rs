@@ -27,7 +27,8 @@ pub fn status_of(e: &anyhow::Error) -> Option<u16> {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    base: String,
+    /// Shared by every clone, so a team that moved (new address) is followed everywhere at once.
+    base: std::sync::Arc<std::sync::RwLock<String>>,
     token: Option<String>,
 }
 
@@ -42,11 +43,20 @@ impl Client {
             .user_agent(concat!("idlehands/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("http client");
-        Self { http, base: base.trim_end_matches('/').to_string(), token: token.map(String::from) }
+        Self { http, base: std::sync::Arc::new(std::sync::RwLock::new(base.trim_end_matches('/').to_string())), token: token.map(String::from) }
+    }
+
+    pub fn base(&self) -> String {
+        self.base.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Point this client (and all its clones) at a new server address.
+    pub fn set_base(&self, base: &str) {
+        *self.base.write().unwrap_or_else(|p| p.into_inner()) = base.trim_end_matches('/').to_string();
     }
 
     fn req(&self, m: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let r = self.http.request(m, format!("{}{}", self.base, path));
+        let r = self.http.request(m, format!("{}{}", self.base(), path));
         match &self.token {
             Some(t) => r.bearer_auth(t),
             None => r,

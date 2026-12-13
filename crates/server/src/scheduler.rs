@@ -68,8 +68,10 @@ pub fn ineligible(job: &QueuedJob, m: &MachineView) -> Option<&'static str> {
         if man.level == idlehands_proto::AccessLevel::L1 {
             return Some("agent jobs need access level L2 or L3");
         }
-        if !man.clis.iter().any(|c| &c.name == cli) {
-            return Some("agent CLI not installed");
+        let Some(c) = man.clis.iter().find(|c| &c.name == cli) else { return Some("agent CLI not installed") };
+        // Using the lender's own account needs that CLI signed in there.
+        if job.spec.login == LoginMode::HostAccount && !c.logged_in {
+            return Some("agent CLI is not signed in on that machine");
         }
     }
     let own_machine = m.user == job.requester;
@@ -286,6 +288,23 @@ mod tests {
         let mut j = job("j", "a", LoginMode::ByoApiKey);
         j.spec.kind = JobKind::Agent { cli: "codex".into(), prompt: "x".into() };
         assert_eq!(ineligible(&j, &machine("m", "r")), Some("agent CLI not installed"));
+    }
+
+    #[test]
+    fn host_account_job_needs_the_cli_signed_in_there() {
+        let mut j = job("j", "a", LoginMode::HostAccount);
+        j.spec.kind = JobKind::Agent { cli: "claude".into(), prompt: "x".into() };
+        let mut m = machine("m", "r");
+        let man = m.manifest.as_mut().unwrap();
+        man.host_account = HostAccountPolicy { enabled: true, allowed_users: vec!["a".into()], daily_limit: 5 };
+        man.clis[0].logged_in = false;
+        assert_eq!(ineligible(&j, &m), Some("agent CLI is not signed in on that machine"));
+        m.manifest.as_mut().unwrap().clis[0].logged_in = true;
+        assert_eq!(ineligible(&j, &m), None);
+        // A job bringing its own key does not care about the lender's login.
+        j.spec.login = LoginMode::ByoApiKey;
+        m.manifest.as_mut().unwrap().clis[0].logged_in = false;
+        assert_eq!(ineligible(&j, &m), None);
     }
 
     #[test]

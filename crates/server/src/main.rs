@@ -22,6 +22,10 @@ enum Cmd {
         /// A machine silent for this long loses its jobs to other machines.
         #[arg(long, default_value_t = 90)]
         offline_secs: u64,
+        /// Announce the team on the local network (Bonjour), so machines can join
+        /// without typing an address and follow it if this machine's address changes.
+        #[arg(long)]
+        advertise: bool,
     },
     /// Create a one-time pairing code for a teammate (valid 24h).
     Invite { user: String },
@@ -44,12 +48,29 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Serve { listen, offline_secs } => {
+        Cmd::Serve { listen, offline_secs, advertise } => {
             let state = idlehands_server::open_state(&cli.data, offline_secs * 1000)?;
             state.store.lock().unwrap().startup_grace(now_ms()).map_err(|e| anyhow::anyhow!(e.msg))?;
             idlehands_server::spawn_sweeper(state.clone(), Duration::from_secs(5));
-            let app = idlehands_server::api::router(state);
+            let app = idlehands_server::api::router(state.clone());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
+            let local = listener.local_addr()?;
+            if advertise && local.ip().is_loopback() {
+                tracing::warn!("not announcing the team: it listens on {local}, which other machines cannot reach (use --listen 0.0.0.0:{})", local.port());
+            }
+            let _advert = if advertise && !local.ip().is_loopback() {
+                let team = state.store.lock().unwrap().team().map_err(|e| anyhow::anyhow!(e.msg))?;
+                let port = listener.local_addr()?.port();
+                match idlehands_discovery::advertise(&team.id, &team.name, &idlehands_discovery::hostname(), port) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        tracing::warn!("could not announce the team on the network: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             tracing::info!("idlehands coordinator listening on http://{listen} (data: {})", cli.data.display());
             axum::serve(listener, app).await?;
         }

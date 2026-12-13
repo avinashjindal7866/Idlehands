@@ -2,7 +2,7 @@
 //! tested directly: host or join a team, run the lending daemon in-process,
 //! send work, and read the team's state for the UI.
 
-use crate::discovery::{self, FoundTeam};
+use idlehands_discovery::{self as discovery, FoundTeam};
 use anyhow::{Context, Result, bail};
 use idlehands::client::Client;
 use idlehands::config::{self, Config};

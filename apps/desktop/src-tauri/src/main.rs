@@ -3,19 +3,24 @@
 
 mod app;
 mod core;
-mod discovery;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let is_cli = args.get(1).is_some_and(|a| idlehands::cli::COMMANDS.contains(&a.as_str()));
+    // Opened from Finder or at login, the app has none of the terminal's setup
+    // (PATH to claude/npm/gradle, JAVA_HOME, proxy and certificate variables):
+    // take it from the login shell, before any thread starts.
+    let login_env = !is_cli && idlehands::setup::adopt_login_env();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
 
     // The app binary is also the `idlehands` command: Claude Code's MCP server,
     // hooks and the in-job guard call it with a subcommand.
-    if args.get(1).is_some_and(|a| idlehands::cli::COMMANDS.contains(&a.as_str())) {
+    if is_cli {
         std::process::exit(rt.block_on(idlehands::cli::run(args)));
     }
 
     init_logging();
+    tracing::info!("Idlehands {} starting; login shell environment {}", env!("CARGO_PKG_VERSION"), if login_env { "loaded" } else { "not available" });
     tauri::async_runtime::set(rt.handle().clone());
     let _guard = rt.enter();
     app::run(args.iter().any(|a| a == "--background"));

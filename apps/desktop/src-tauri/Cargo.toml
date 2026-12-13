@@ -17,12 +17,12 @@ tauri-build = { version = "2", features = [] }
 idlehands = { path = "../../../crates/daemon" }
 idlehands-server = { path = "../../../crates/server" }
 idlehands-proto = { path = "../../../crates/proto" }
+idlehands-discovery = { path = "../../../crates/discovery" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
-mdns-sd = "0.13"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

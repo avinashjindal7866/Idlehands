@@ -1,0 +1,12 @@
+[package]
+name = "idlehands-discovery"
+description = "Find Idlehands teams on the local network (Bonjour / mDNS)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mdns-sd = "0.13"
+serde.workspace = true
+anyhow.workspace = true

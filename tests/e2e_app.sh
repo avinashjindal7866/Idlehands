@@ -39,29 +39,40 @@ json.dump(c,open(p,"w"))
 PY
 echo "{\"port\": $PORT}" > "$A/host.json"
 
-echo "launch Idlehands.app in the background"
-IDLEHANDS_HOME="$A" "$EXE" --background >"$T/app.out" 2>&1 & APP_PID=$!
+echo "launch Idlehands.app in the background, as Finder/login would: almost no environment"
+# A login shell whose profile adds a tool folder to PATH (like Homebrew or the Android SDK).
+mkdir -p "$T/tools"; printf '#!/bin/sh\necho tool-from-login-shell\n' > "$T/tools/ih-marker-tool"; chmod +x "$T/tools/ih-marker-tool"
+printf '#!/bin/sh\nexport PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin"\nexport JAVA_TOOL_OPTIONS=-Dfrom.login.shell=1\nshift 3; eval "$1"\n' "$T/tools" > "$T/loginsh"; chmod +x "$T/loginsh"
+env -i HOME="$HOME" USER="$USER" SHELL="$T/loginsh" PATH=/usr/bin:/bin IDLEHANDS_HOME="$A" "$EXE" --background >"$T/app.out" 2>&1 & APP_PID=$!
 check "the app hosts the team server" "wait_for \"curl -sf $URL/health >/dev/null\" 30"
 IDLEHANDS_HOME="$B" "$BIN/idlehands" pair "$URL" "$C2" --name mate-mac --level L3 >/dev/null
 check "teammate joins the app's team" "[ -f $B/config.json ]"
 check "the app's built-in engine lends this machine" "wait_for \"IDLEHANDS_HOME=$B $BIN/idlehands machines | grep -q 'app-mac.*sharing'\" 30"
-bonjour() { local f="$T/dnssd.txt"; dns-sd -B _idlehands._tcp local. >"$f" 2>&1 & local p=$!; sleep 3; kill $p 2>/dev/null; wait $p 2>/dev/null; grep -q "E2E squad $PORT" "$f"; }
-# Control: can this machine's network carry Bonjour at all? (CI VMs often block multicast.)
-dns-sd -R ctl-$PORT _idlehands-ctl._tcp local. 9 >/dev/null 2>&1 & CTL=$!
-sleep 1; dns-sd -B _idlehands-ctl._tcp local. >"$T/ctl.txt" 2>&1 & CB=$!; sleep 3; kill $CB $CTL 2>/dev/null; wait $CB $CTL 2>/dev/null
-if grep -q "ctl-$PORT" "$T/ctl.txt"; then
-  check "team is visible on the network (Bonjour)" "bonjour"
+# Teams are found with the same code the app's Join screen uses (`discover`).
+seen() { "$EXE" discover 2>/dev/null | grep -q "$1"; }
+# Control: can this network carry our announcements at all? (CI VMs often block multicast.)
+CPORT=$((PORT + 7))
+"$BIN/idlehands-server" --data "$T/ctl" set-name "Control $PORT" >/dev/null
+"$BIN/idlehands-server" --data "$T/ctl" serve --listen "0.0.0.0:$CPORT" --advertise >/dev/null 2>&1 & CTL=$!
+if wait_for "seen 'Control $PORT'" 10; then
   MDNS=1
+  check "the app's team is found on the network (as the Join screen finds it)" "wait_for \"seen 'E2E squad $PORT'\" 10"
 else
-  echo "  - skipped Bonjour checks: this machine's network carries no multicast (a control service was not visible either)"
   MDNS=0
+  echo "  - skipped network discovery checks: this machine's network carries no multicast (a control team was not visible either)"
 fi
+kill $CTL 2>/dev/null; wait $CTL 2>/dev/null
 
 echo "work sent by the teammate runs inside the app"
 OUT=$(IDLEHANDS_HOME="$B" "$BIN/idlehands" run --wait-secs 120 -- 'echo "ran-in-app pid=$$"; exit 3' 2>"$T/run.err"); CODE=$?
 check "output comes back from the app's engine" 'grep -q "ran-in-app" <<<"$OUT"'
 check "exit code comes back (3)" "[ $CODE -eq 3 ]"
 check "job is reported as run on app-mac" "grep -q 'on app-mac' $T/run.err"
+
+OUT=$(IDLEHANDS_HOME="$B" "$BIN/idlehands" run --no-files --wait-secs 120 -- 'ih-marker-tool; echo "jto=$JAVA_TOOL_OPTIONS"' 2>/dev/null)
+check "jobs get the login shell's PATH (tools from ~/.zshrc)" 'grep -q tool-from-login-shell <<<"$OUT"'
+check "and its other settings (e.g. Java certificate options)" 'grep -q "jto=-Dfrom.login.shell=1" <<<"$OUT"'
+check "the app logged that it loaded them" "grep -q 'login shell environment loaded' $A/logs/app.log"
 
 echo "single instance and clean shutdown"
 IDLEHANDS_HOME="$A" "$EXE" --background >/dev/null 2>&1 & SECOND=$!
@@ -73,8 +84,7 @@ check "quitting (SIGTERM, like logout) hands off and exits" "wait_for '! kill -0
 check "it said so in the log" "grep -q 'handed off; quitting' $A/logs/app.log"
 APP_PID=""
 check "quitting the app stops its team server" "wait_for '! curl -sf $URL/health >/dev/null' 10"
-gone() { local f="$T/dnssd2.txt"; dns-sd -B _idlehands._tcp local. >"$f" 2>&1 & local p=$!; sleep 3; kill $p 2>/dev/null; wait $p 2>/dev/null; ! grep "E2E squad $PORT" "$f" | grep -q " Add "; }
-[ "$MDNS" = 1 ] && check "the team says goodbye on the network when the app quits" "gone"
+[ "$MDNS" = 1 ] && check "the team disappears from the network when the app quits" "wait_for \"! seen 'E2E squad $PORT'\" 10"
 check "no launch-at-login entry was created by the test" "! grep -rqs \"$T\" ~/Library/LaunchAgents"
 
 echo; echo "passed $PASS, failed $FAIL"

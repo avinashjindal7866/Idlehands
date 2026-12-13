@@ -133,7 +133,10 @@ check "remote process was killed (marker never written)" "[ ! -e '$T/cancel-mark
 echo "8. once-only command interrupted by a crash waits for confirmation"
 ih l2 pause >/dev/null; wait_for '[ "$(machine_state priya-mac)" = paused ]' 10
 J=$(submit_run -- 'sleep 8 && echo pushed # git push')
-wait_for "ih me job $J | head -1 | grep -q 'running on rahul-mac'" 20; sleep 2
+wait_for "ih me job $J | head -1 | grep -q 'running on rahul-mac'" 20
+# Kill the lender the moment the server has its "about to" note: from here the action
+# may have happened, so it must never simply run again.
+wait_for "ih me logs $J 2>/dev/null | grep -q 'about to'" 20
 kill -9 $PID_l1; ih l2 resume >/dev/null
 check "job waits for confirmation instead of rerunning" "wait_for 'status_is $J waiting_confirm' 30"
 check "requester asked to confirm" "ih me inbox | grep -q 'once-only action'"
@@ -232,11 +235,23 @@ OUT=$(cd "$REPO" && ih me run -- "perl -e 'setpgrp(0,0); \$0=\"$TAG\"; sleep 300
 check "the background process really ran during the job" 'grep -q alive-during-job <<<"$OUT"'
 check "its background process (own process group) is gone" "wait_for '! pgrep -f $TAG >/dev/null' 10"
 
+echo "22. the team server moves to a new address; every machine follows it"
+kill $SERVER; wait $SERVER 2>/dev/null
+PORT2=$((PORT + 1)); [ $PORT2 -gt 65000 ] && PORT2=$((PORT - 1))
+"$BIN/idlehands-server" --data "$T/server" serve --listen "0.0.0.0:$PORT2" --offline-secs 6 --advertise >>"$T/server.log" 2>&1 & SERVER=$!
+wait_for "curl -sf http://127.0.0.1:$PORT2/health >/dev/null" 20
+if wait_for "ih me discover 2>/dev/null | grep -q ':$PORT2'" 15; then
+  check "machines found the team's new address by themselves" "wait_for 'grep -q :$PORT2 $T/me/config.json && grep -q :$PORT2 $T/l1/config.json && grep -q :$PORT2 $T/l2/config.json' 90"
+  check "and keep working there" "wait_for '[ \"\$(machine_state rahul-mac)\" = sharing ]' 30 && (cd $REPO && ih me run -- echo moved-ok 2>/dev/null) | grep -q moved-ok"
+else
+  echo "  - skipped: this machine's network carries no multicast (the team was not visible to discover either)"
+fi
+
 echo "18. lenders clean up job folders"
 sleep 2
 check "no leftover job folders on lenders" "[ -z \"\$(ls '$T/l1/work' '$T/l2/work' 2>/dev/null | grep job-)\" ]"
 
 echo; echo "passed $PASS, failed $FAIL"
 for f in "${FAILED[@]:-}"; do [ -n "$f" ] && echo "  failed: $f"; done
-if [ $FAIL -ne 0 ]; then echo "--- logs in $T"; tail -20 "$T/l1.log" "$T/l2.log" "$T/me.log" "$T/server.log"; trap - EXIT; fi
+if [ $FAIL -ne 0 ]; then echo "--- logs in $T"; tail -n 20 "$T/l1.log" "$T/l2.log" "$T/me.log" "$T/server.log"; trap - EXIT; fi
 [ $FAIL -eq 0 ]

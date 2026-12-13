@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/server", "crates/daemon", "apps/desktop/src-tauri"]
+members = ["crates/proto", "crates/discovery", "crates/server", "crates/daemon", "apps/desktop/src-tauri"]
 # The desktop app needs a GUI toolkit; plain `cargo build/test` covers the engine only.
-default-members = ["crates/proto", "crates/server", "crates/daemon"]
+default-members = ["crates/proto", "crates/discovery", "crates/server", "crates/daemon"]
 
 [workspace.package]
 version = "0.1.0"

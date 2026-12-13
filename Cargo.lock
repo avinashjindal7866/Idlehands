@@ -2065,6 +2065,7 @@ dependencies = [
  "clap",
  "crypto_box",
  "glob",
+ "idlehands-discovery",
  "idlehands-proto",
  "libc",
  "reqwest 0.12.28",
@@ -2085,10 +2086,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "idlehands",
+ "idlehands-discovery",
  "idlehands-proto",
  "idlehands-server",
  "libc",
- "mdns-sd",
  "serde",
  "serde_json",
  "tauri",
@@ -2101,6 +2102,15 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "idlehands-discovery"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mdns-sd",
+ "serde",
 ]
 
 [[package]]
@@ -2119,6 +2129,7 @@ dependencies = [
  "axum",
  "clap",
  "hex",
+ "idlehands-discovery",
  "idlehands-proto",
  "rand 0.8.8",
  "reqwest 0.12.28",

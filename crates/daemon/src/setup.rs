@@ -9,6 +9,65 @@ use idlehands_proto::{AccessLevel, LoginMode};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// Variables a login shell sets that describe that shell, not the user's setup.
+const SHELL_ONLY: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PROMPT", "RPROMPT", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "COLUMNS", "LINES", "ZSH_EXECUTION_STRING"];
+
+/// The environment a terminal would have: run `shell -l -i` (so ~/.zprofile,
+/// ~/.zshrc, ~/.bash_profile… apply) and read its `env`. Apps opened at login or
+/// from Finder get a bare environment otherwise: no Homebrew/nvm PATH, no
+/// JAVA_HOME or ANDROID_HOME, no proxy or certificate settings.
+pub fn login_shell_env(shell: &Path, timeout: std::time::Duration) -> Option<Vec<(String, String)>> {
+    const START: &str = "__IDLEHANDS_ENV_START__";
+    let script = format!("printf '\\n{START}\\n'; env -0");
+    let mut child = std::process::Command::new(shell)
+        .args(["-l", "-i", "-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![];
+        let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let buf = reader.join().ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = &text[text.find(START)? + START.len()..];
+    let vars: Vec<(String, String)> = body
+        .trim_start_matches('\n')
+        .split('\0')
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace) && !SHELL_ONLY.contains(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    vars.iter().any(|(k, _)| k == "PATH").then_some(vars)
+}
+
+/// Apply the login shell's environment to this process. Call before any thread starts.
+pub fn adopt_login_env() -> bool {
+    let shell = std::env::var_os("SHELL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }));
+    let Some(vars) = login_shell_env(&shell, std::time::Duration::from_secs(10)) else { return false };
+    for (k, v) in vars {
+        // SAFETY: called at startup before other threads exist.
+        unsafe { std::env::set_var(k, v) };
+    }
+    true
+}
+
 /// This machine's short name ("Avinashs-MacBook-Air").
 pub fn hostname() -> String {
     std::process::Command::new("hostname")
@@ -26,7 +85,13 @@ pub async fn pair(server: &str, code: &str, name: Option<&str>, level: AccessLev
     let name = name.map(str::to_string).unwrap_or_else(hostname);
     let server = server.trim().trim_end_matches('/').to_string();
     let v: Value = Client::new(&server, None).post("/v1/pair", &json!({ "code": code, "device_name": name, "public_key": pk })).await?;
+    let team_id = Client::with_timeout(&server, v["token"].as_str(), std::time::Duration::from_secs(5))
+        .get::<Value>("/v1/team")
+        .await
+        .ok()
+        .and_then(|t| t["id"].as_str().map(str::to_string));
     let cfg = Config {
+        team_id,
         server,
         device_id: v["device_id"].as_str().unwrap_or_default().into(),
         user: v["user"].as_str().unwrap_or_default().into(),
@@ -132,6 +197,50 @@ pub fn claude_installed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_shell(dir: &Path, body: &str) -> PathBuf {
+        let p = dir.join("fakesh");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn reads_the_login_shell_environment() {
+        let d = tempfile::tempdir().unwrap();
+        // Like a real shell: prints noise from .zshrc first, then runs the -c script.
+        let sh = fake_shell(d.path(), "echo 'welcome banner'\nexport PATH=/opt/homebrew/bin:/usr/bin JAVA_HOME=/jdk 'MULTI=a b'\nexport JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/corp.jks'\nexport SHLVL=3\nshift 3; eval \"$1\"");
+        let env = login_shell_env(&sh, std::time::Duration::from_secs(5)).unwrap();
+        let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+        assert_eq!(get("PATH").as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(get("JAVA_HOME").as_deref(), Some("/jdk"));
+        assert_eq!(get("JAVA_TOOL_OPTIONS").as_deref(), Some("-Djavax.net.ssl.trustStore=/corp.jks"), "certificate settings from .zshrc reach jobs");
+        assert_eq!(get("MULTI").as_deref(), Some("a b"));
+        assert!(get("SHLVL").is_none(), "shell bookkeeping is not copied");
+    }
+
+    /// This machine's real login shell: `cargo test -- --ignored real_login_shell --nocapture`.
+    #[test]
+    #[ignore = "reads the developer's own shell profile"]
+    fn real_login_shell_gives_a_fuller_path() {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let env = login_shell_env(Path::new(&shell), std::time::Duration::from_secs(10)).expect("login shell readable");
+        let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap();
+        println!("login PATH: {path}");
+        assert!(path.split(':').count() > 4, "more than the bare /usr/bin:/bin:/usr/sbin:/sbin");
+    }
+
+    #[test]
+    fn a_hanging_or_broken_shell_profile_does_not_block_startup() {
+        let d = tempfile::tempdir().unwrap();
+        let hang = fake_shell(d.path(), "sleep 30");
+        let t = std::time::Instant::now();
+        assert!(login_shell_env(&hang, std::time::Duration::from_millis(500)).is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        let broken = fake_shell(d.path(), "exit 1");
+        assert!(login_shell_env(&broken, std::time::Duration::from_secs(2)).is_none());
+        assert!(login_shell_env(Path::new("/nonexistent/shell"), std::time::Duration::from_secs(1)).is_none());
+    }
 
     #[test]
     fn hooks_install_once_keep_other_settings_and_uninstall_cleanly() {

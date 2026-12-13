@@ -101,6 +101,9 @@ pub struct Config {
     /// Login option used when a job doesn't say.
     #[serde(default = "default_login")]
     pub default_login: idlehands_proto::LoginMode,
+    /// The team's id, used to find it again on the network if its address changes.
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 fn default_login() -> idlehands_proto::LoginMode {

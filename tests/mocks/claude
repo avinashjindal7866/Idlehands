@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Mock Claude Code CLI for tests. Speaks the stream-json protocol the daemon parses.
 # Behaviour is chosen by keywords in the prompt: GUARD, SLOW, ENV (default: write hello.txt).
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  [ -n "${MOCK_CLAUDE_SIGNED_OUT:-}" ] && echo '{ "loggedIn": false }' || echo '{ "loggedIn": true, "authMethod": "claude.ai" }'
+  exit 0
+fi
 prompt=""; settings=""; sources=""
 while [ $# -gt 0 ]; do
   case "$1" in

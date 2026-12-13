@@ -70,6 +70,23 @@ pub fn best_url(addrs: &[Ipv4Addr], port: u16) -> Option<String> {
     v.first().map(|a| format!("http://{a}:{port}"))
 }
 
+/// The team's new address if it shows up on the network somewhere other than `current`.
+pub fn moved_to(found: &[FoundTeam], team_id: &str, current: &str) -> Option<String> {
+    let t = found.iter().find(|t| t.id == team_id)?;
+    (t.url.trim_end_matches('/') != current.trim_end_matches('/')).then(|| t.url.clone())
+}
+
+/// This machine's short name.
+pub fn hostname() -> String {
+    std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "machine".into())
+}
+
 /// Listen for teams for `wait`, returning each team once.
 pub fn browse(wait: Duration) -> anyhow::Result<Vec<FoundTeam>> {
     let daemon = ServiceDaemon::new()?;
@@ -110,6 +127,15 @@ mod tests {
         assert_eq!(best_url(&a, 8787).unwrap(), "http://192.168.0.113:8787");
         assert_eq!(best_url(&[Ipv4Addr::new(100, 101, 1, 2)], 9000).unwrap(), "http://100.101.1.2:9000", "Tailscale address still works");
         assert!(best_url(&[Ipv4Addr::new(169, 254, 1, 1), Ipv4Addr::LOCALHOST], 1).is_none());
+    }
+
+    #[test]
+    fn follows_a_team_only_when_its_address_changed() {
+        let t = |id: &str, url: &str| FoundTeam { id: id.into(), name: "n".into(), host: "h".into(), url: url.into() };
+        let found = [t("team-a", "http://192.168.0.20:8787"), t("team-b", "http://192.168.0.9:8787")];
+        assert_eq!(moved_to(&found, "team-a", "http://192.168.0.113:8787").as_deref(), Some("http://192.168.0.20:8787"));
+        assert_eq!(moved_to(&found, "team-a", "http://192.168.0.20:8787/"), None, "same place: nothing to do");
+        assert_eq!(moved_to(&found, "team-z", "http://x"), None, "never jump to a different team");
     }
 
     #[test]

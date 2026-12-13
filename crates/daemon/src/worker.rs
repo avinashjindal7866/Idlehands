@@ -111,15 +111,59 @@ pub fn detect_clis() -> Vec<CliInfo> {
         .iter()
         .filter(|c| sandbox::which(c).is_some())
         .map(|c| {
-            let version = std::process::Command::new(c)
-                .arg("--version")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().lines().next().unwrap_or("").to_string());
-            CliInfo { name: c.to_string(), logged_in: version.is_some(), version }
+            let version = run_briefly(c, &["--version"]).filter(|(ok, _)| *ok).map(|(_, out)| out.trim().lines().next().unwrap_or("").to_string());
+            let probe = match *c {
+                "claude" => run_briefly(c, &["auth", "status"]),
+                "codex" => run_briefly(c, &["login", "status"]),
+                "cursor-agent" => run_briefly(c, &["status"]),
+                _ => None,
+            };
+            let gemini_creds = home_dir().join(".gemini/oauth_creds.json").exists() || std::env::var_os("GEMINI_API_KEY").is_some();
+            CliInfo { name: c.to_string(), logged_in: version.is_some() && logged_in(c, probe.as_ref(), gemini_creds), version }
         })
         .collect()
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Run a quick CLI probe with a time limit: (exit ok, stdout + stderr).
+fn run_briefly(program: &str, args: &[&str]) -> Option<(bool, String)> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some((out.status.success(), text))
+}
+
+/// Whether an agent CLI is signed in, from its own status command.
+pub fn logged_in(cli: &str, probe: Option<&(bool, String)>, gemini_creds: bool) -> bool {
+    let plain = |t: &str| t.replace('\u{1b}', "").to_lowercase();
+    match (cli, probe) {
+        ("claude", Some((_, out))) => serde_json::from_str::<Value>(out.trim()).ok().and_then(|v| v["loggedIn"].as_bool()).unwrap_or(false),
+        ("codex", Some((ok, out))) => *ok && plain(out).contains("logged in") && !plain(out).contains("not logged in"),
+        ("cursor-agent", Some((ok, out))) => *ok && plain(out).contains("logged in") && !plain(out).contains("not logged in"),
+        ("gemini", _) => gemini_creds,
+        _ => false,
+    }
 }
 
 pub fn build_manifest(cfg: &Config, clis: &[CliInfo]) -> Manifest {
@@ -173,7 +217,7 @@ fn lock_file(path: &Path) -> Result<DaemonLock> {
     Ok(DaemonLock(f))
 }
 
-pub async fn run(cfg: Config) -> Result<()> {
+pub async fn run(mut cfg: Config) -> Result<()> {
     let _lock = lock_daemon()?;
     let home = config::home();
     std::fs::create_dir_all(&home)?;
@@ -232,6 +276,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     let mut clis = detect_clis();
     let mut clis_at = Instant::now();
     let mut warned_level = false;
+    let mut failing_since: Option<Instant> = None;
+    let mut last_search: Option<Instant> = None;
+    let mut team_id_checked = false;
     let policy = Policy {
         owner_reserve_pct: cfg.sharing.owner_reserve_pct,
         battery_floor_pct: cfg.sharing.battery_floor_pct,
@@ -287,6 +334,18 @@ pub async fn run(cfg: Config) -> Result<()> {
 
         match client.post::<_, HeartbeatResponse>("/v1/heartbeat", &req).await {
             Ok(resp) => {
+                failing_since = None;
+                if cfg.team_id.is_none() && !team_id_checked {
+                    // Configs from before team ids: learn it once so the team can be found again.
+                    team_id_checked = true;
+                    if let Ok(t) = client.get::<Value>("/v1/team").await {
+                        if let (Some(id), Ok(mut saved)) = (t["id"].as_str(), Config::load()) {
+                            saved.team_id = Some(id.to_string());
+                            let _ = saved.save();
+                            cfg.team_id = saved.team_id;
+                        }
+                    }
+                }
                 for r in resp.revoke {
                     if let Some(j) = jobs.get(&r.job_id) {
                         tracing::info!("lease {} revoked: {}", r.job_id, r.reason);
@@ -312,7 +371,35 @@ pub async fn run(cfg: Config) -> Result<()> {
                     jobs.insert(id, RunningJob { epoch, stop: tx, handle });
                 }
             }
-            Err(e) => tracing::debug!("heartbeat failed: {e}"),
+            Err(e) => {
+                tracing::debug!("heartbeat failed: {e}");
+                // The team server may have a new address (DHCP, another Wi-Fi):
+                // look for the same team on the network and follow it.
+                let since = *failing_since.get_or_insert_with(Instant::now);
+                let due = last_search.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(30));
+                if since.elapsed() >= Duration::from_secs(15) && due {
+                    last_search = Some(Instant::now());
+                    if let Some(team) = cfg.team_id.clone() {
+                        let current = client.base();
+                        let found = tokio::task::spawn_blocking(move || {
+                            idlehands_discovery::browse(Duration::from_secs(3)).ok().and_then(|f| idlehands_discovery::moved_to(&f, &team, &current))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(url) = found {
+                            tracing::info!("the team moved to {url}; following it");
+                            client.set_base(&url);
+                            if let Ok(mut saved) = Config::load() {
+                                if saved.device_id == cfg.device_id {
+                                    saved.server = url;
+                                    let _ = saved.save();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if !jobs.is_empty() {
@@ -813,6 +900,24 @@ async fn final_results(ctx: &Ctx, a: &Assignment, dir: &Path, text: &mut String)
     }
 }
 
+/// Wait until every event of `job` reached the team server. Returns a stop
+/// reason instead if the job was stopped or moved meanwhile.
+async fn deliver_before_acting(ctx: &Ctx, job: &str, stop: &watch::Receiver<Option<StopReason>>) -> Option<StopReason> {
+    loop {
+        if flush(ctx).await.iter().any(|f| f == job) {
+            return Some(StopReason::Revoked("the job moved to another machine".into()));
+        }
+        let pending = ctx.journal.lock().unwrap_or_else(|p| p.into_inner()).has_unsent(job).unwrap_or(true);
+        if !pending {
+            return None;
+        }
+        if let Some(r) = stop.borrow().clone() {
+            return Some(r);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Read guard-hook findings appended to the job's events file since `pos`.
 fn drain_guard_events(ctx: &Ctx, job: &str, epoch: u64, file: &Path, pos: &mut u64) {
     let Ok(all) = std::fs::read_to_string(file) else { return };
@@ -936,6 +1041,12 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
             let once = guard::tag_command(command) == ToolTag::OnceOnly;
             if once {
                 ctx.emit(job, epoch, EventKind::OnceOnlyIntent { action: command.clone() });
+                // Declare, then act: a once-only command starts only after the team server
+                // holds its intent. Otherwise a crash in the gap would let the job run again
+                // elsewhere and the deploy/publish/push would happen twice.
+                if let Some(r) = deliver_before_acting(ctx, job, stop).await {
+                    return Ok(Some(r));
+                }
             }
             ctx.emit(job, epoch, EventKind::Progress { text: format!("running: {command}") });
             let inner = Launch {
@@ -1141,6 +1252,53 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
 mod tests {
 
     #[test]
+    fn once_only_never_starts_while_the_team_server_cannot_hear_about_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ctx = Ctx {
+                cfg: test_cfg(),
+                // Nothing listens on port 1: every delivery fails.
+                client: Client::with_timeout("http://127.0.0.1:1", Some("t"), Duration::from_millis(300)),
+                journal: Arc::new(Mutex::new(Journal::open_in_memory().unwrap())),
+                secrets_in: Default::default(),
+                proxy_port: None,
+                exe: PathBuf::from("idlehands"),
+                work_root: std::env::temp_dir(),
+                runtime: None,
+                job_pids: Default::default(),
+            };
+            ctx.emit("job-1", 1, EventKind::OnceOnlyIntent { action: "npm publish".into() });
+            let (tx, rx) = watch::channel(None);
+            let started = Instant::now();
+            let waiter = deliver_before_acting(&ctx, "job-1", &rx);
+            tokio::pin!(waiter);
+            // Still waiting after 2.5 s: the command has not been allowed to start.
+            assert!(tokio::time::timeout(Duration::from_millis(2500), &mut waiter).await.is_err());
+            tx.send(Some(StopReason::Revoked("cancelled".into()))).unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("stops when cancelled");
+            assert!(matches!(r, Some(StopReason::Revoked(_))));
+            assert!(started.elapsed() >= Duration::from_millis(2500));
+        });
+    }
+
+
+    #[test]
+    fn reads_each_cli_login_state() {
+        let ok = |t: &str| Some((true, t.to_string()));
+        assert!(logged_in("claude", ok(r#"{ "loggedIn": true, "authMethod": "claude.ai" }"#).as_ref(), false));
+        assert!(!logged_in("claude", ok(r#"{ "loggedIn": false }"#).as_ref(), false));
+        assert!(!logged_in("claude", ok("not json").as_ref(), false));
+        assert!(!logged_in("claude", None, false), "a hanging probe means unknown, shown as not signed in");
+        assert!(logged_in("cursor-agent", ok("\u{1b}[32m✓ Logged in as someone\u{1b}[0m").as_ref(), false));
+        assert!(!logged_in("cursor-agent", ok("Not logged in").as_ref(), false));
+        assert!(logged_in("codex", ok("Logged in using ChatGPT").as_ref(), false));
+        assert!(!logged_in("codex", Some((false, "Not logged in".into())).as_ref(), false));
+        assert!(logged_in("gemini", None, true));
+        assert!(!logged_in("gemini", None, false));
+    }
+
+
+    #[test]
     fn never_kills_everything_when_the_l2_user_is_really_us() {
         // A sudo that runs commands as ourselves (like the test mock) must not
         // turn "stop every process of the hidden user" into "stop all of mine".
@@ -1177,6 +1335,7 @@ mod tests {
             sharing: crate::config::Sharing { level: AccessLevel::L3, ..Default::default() },
             auto_offload: true,
             default_login: idlehands_proto::LoginMode::ByoApiKey,
+            team_id: None,
         }
     }
 

@@ -29,7 +29,11 @@ enum Cmd {
         level: String,
     },
     /// Run the background daemon (lends this machine, runs jobs, reports results).
-    Daemon,
+    Daemon {
+        /// Take PATH and other settings from the login shell (for launchd/systemd, which start with almost none).
+        #[arg(long)]
+        login_env: bool,
+    },
     /// Run a heavy command on a free teammate machine; output streams back.
     Run {
         #[arg(long, default_value_t = 3600)]
@@ -104,6 +108,8 @@ enum Cmd {
         #[arg(long)]
         to: Option<PathBuf>,
     },
+    /// Teams announced on this network (to join without typing an address).
+    Discover,
     /// Team machines and their load.
     Machines,
     /// Jobs and cost per person, login option and lending machine.
@@ -190,7 +196,7 @@ fn parse_level(s: &str) -> Result<AccessLevel> {
 pub const COMMANDS: &[&str] = &[
     "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "confirm", "apply", "machines", "usage",
     "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login", "results",
-    "install-claude", "doctor", "help", "--help", "-h", "--version", "-V",
+    "install-claude", "doctor", "discover", "help", "--help", "-h", "--version", "-V",
 ];
 
 /// Run the command line with `args` (args[0] is the program name). Returns the exit code.
@@ -231,7 +237,12 @@ async fn real_main(cli: Cli) -> Result<()> {
                 println!("L2 needs a hidden user on this machine first: run `idlehands setup-l2`.");
             }
         }
-        Cmd::Daemon => worker::run(Config::load()?).await?,
+        Cmd::Daemon { login_env } => {
+            if login_env && !setup::adopt_login_env() {
+                tracing::warn!("could not read the login shell's environment; using the service's");
+            }
+            worker::run(Config::load()?).await?
+        }
         Cmd::Run { wait_secs, machine, secrets, get, no_files, command } => {
             let cfg = Config::load()?;
             let c = client(&cfg);
@@ -342,6 +353,15 @@ async fn real_main(cli: Cli) -> Result<()> {
         Cmd::Apply { id } => {
             let (n, root) = apply_job(&client(&Config::load()?), &id, &std::env::current_dir()?).await?;
             println!("Applied {n} file(s) from {id} into {}. Review with `git diff`.", root.display());
+        }
+        Cmd::Discover => {
+            let found = tokio::task::spawn_blocking(|| idlehands_discovery::browse(Duration::from_secs(3))).await??;
+            if found.is_empty() {
+                println!("No team found on this network.");
+            }
+            for t in found {
+                println!("{}  {}  (on {}, team id {})", t.name, t.url, t.host, t.id);
+            }
         }
         Cmd::Machines => {
             let ms: Vec<Value> = client(&Config::load()?).get("/v1/machines").await?;
@@ -521,7 +541,11 @@ async fn doctor() -> Result<()> {
         println!("! no agent CLI found (claude, codex, gemini, cursor-agent): this machine can still run commands");
     }
     for c in clis {
-        println!("✓ {} {}", c.name, c.version.unwrap_or_default());
+        if c.logged_in {
+            println!("✓ {} {} (signed in)", c.name, c.version.unwrap_or_default());
+        } else {
+            println!("! {} {} is installed but not signed in: run `{}` once to sign in", c.name, c.version.unwrap_or_default(), c.name);
+        }
     }
     let s = config::read_env_file("secrets.env");
     println!("{} secrets in ~/.idlehands/secrets.env (sent only by name, sealed per job)", s.len());
