@@ -123,7 +123,7 @@ impl ProcessGroup {
     }
 
     /// Take ownership of a started child's group.
-    #[allow(unused_variables)]
+    #[allow(unused_variables, clippy::needless_return)]
     pub fn adopt(child: &tokio::process::Child) -> Self {
         let pid = child.id().unwrap_or(0);
         #[cfg(windows)]

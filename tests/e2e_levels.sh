@@ -74,7 +74,10 @@ if command -v curl >/dev/null; then
 fi
 J=$(cd "$REPO" && ih me run --wait-secs 1 -- 'perl -e "setpgrp(0,0); sleep 300" & echo started' 2>&1 | sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' | head -1)
 check "a job with a background process finishes" "wait_for 'status_is $J done' 60"
-check "nothing of the hidden user keeps running afterwards" "wait_for '! pgrep -u idlehands >/dev/null' 15"
+# What the hidden user still runs, minus the helpers macOS itself starts for any user
+# that has run something (cfprefsd, trustd, distnoted… from /usr/libexec and /System).
+leftovers() { ps -U idlehands -o pid=,command= 2>/dev/null | grep -vE ' (/usr/libexec/|/System/|/usr/sbin/)' | grep -v '^ *$'; }
+check "nothing of the hidden user keeps running afterwards" "wait_for '[ -z \"\$(leftovers)\" ]' 15" || leftovers
 rm -rf "$OWNER_DIR"
 
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then

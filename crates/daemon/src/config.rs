@@ -141,6 +141,9 @@ pub fn restrict(p: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
     }
+    // Windows: files under the user's profile are private to that user already.
+    #[cfg(not(unix))]
+    let _ = p;
 }
 
 pub fn paused_flag() -> PathBuf {

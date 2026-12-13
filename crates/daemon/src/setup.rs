@@ -211,10 +211,12 @@ pub fn claude_installed() -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn fake_shell(dir: &Path, body: &str) -> PathBuf {
         fake_shell_with(dir, body, true)
     }
 
+    #[cfg(unix)]
     fn fake_shell_with(dir: &Path, body: &str, warm: bool) -> PathBuf {
         let p = dir.join("fakesh");
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
