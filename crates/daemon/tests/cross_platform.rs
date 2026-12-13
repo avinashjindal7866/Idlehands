@@ -167,6 +167,6 @@ async fn windows_safe_mode_isolates_jobs() {
 
     let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "curl -s -m 8 --noproxy '*' -o /dev/null https://example.com && echo direct-open || echo direct-blocked"]);
     assert!(text(&o).contains("direct-blocked"), "firewall: {}", text(&o));
-    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "curl -s -m 20 -o /dev/null -w '%{http_code}' https://registry.npmjs.org/"]);
+    let o = ih(&t, "me", &["run", "--no-files", "--wait-secs", "180", "--", "curl -sS -m 20 -o /dev/null -w '%{http_code}' https://registry.npmjs.org/ 2>&1"]);
     assert!(text(&o).contains("200"), "allowlisted sites work through the proxy: {}", text(&o));
 }

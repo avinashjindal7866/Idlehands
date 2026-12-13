@@ -94,8 +94,19 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
                 ("TEMP".into(), home.join("tmp").display().to_string()),
                 ("TMP".into(), home.join("tmp").display().to_string()),
             ];
+            // Windows checks certificate revocation by contacting the issuer directly,
+            // which the job firewall blocks; HTTPS goes through the proxy instead and the
+            // certificate itself is still verified. curl reads .curlrc; git, these variables.
+            env.extend([
+                ("CURL_HOME".to_string(), home.display().to_string()),
+                ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+                ("GIT_CONFIG_KEY_0".to_string(), "http.schannelCheckRevoke".to_string()),
+                ("GIT_CONFIG_VALUE_0".to_string(), "false".to_string()),
+            ]);
             env.extend(inner.env.iter().cloned());
             let _ = std::fs::create_dir_all(home.join("tmp"));
+            let _ = std::fs::write(home.join(".curlrc"), "ssl-no-revoke\n");
+            let _ = std::fs::write(home.join("_curlrc"), "ssl-no-revoke\n");
             let run_as = o.l2_password.clone().map(|password| RunAs { user: o.l2_user.clone(), password });
             Launch { env, home: Some(home), inherit_env: false, run_as, ..inner }
         }
