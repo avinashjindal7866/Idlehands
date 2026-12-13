@@ -69,7 +69,18 @@ pub fn pre_decision(msgs: &[InboxMessage], tool: &str, command: Option<&str>, ov
     None
 }
 
+/// Inside a borrowed-machine job the lender's own Claude settings may still be
+/// loaded (host-account login). The team hooks belong to the owner's sessions,
+/// not to jobs: they must not read the owner's inbox or bounce the job's
+/// commands elsewhere. Jobs have their own guard hook.
+pub fn inside_job() -> bool {
+    std::env::var_os("IDLEHANDS_JOB_ID").is_some_and(|v| !v.is_empty())
+}
+
 pub async fn run(mode: &str) {
+    if inside_job() {
+        return;
+    }
     let input = read_stdin();
     let Ok(cfg) = Config::load() else { return };
     let client = Client::with_timeout(&cfg.server, Some(&cfg.token), Duration::from_secs(3));

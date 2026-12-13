@@ -166,6 +166,8 @@ echo '{"cpu_pct":95,"mem_pct":40}' > "$T/me.tel"
 wait_for '[ "$(machine_state rahul-mac)" = sharing ]' 20
 OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
 check "suggests idlehands run" 'grep -q "idlehands run -- npm test" <<<"$OUT"'
+OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_JOB_ID=job-x IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
+check "owner hooks stay quiet inside a job (same overload)" '[ -z "$OUT" ]'
 ih l1 pause >/dev/null; ih l2 pause >/dev/null
 wait_for '[ "$(machine_state rahul-mac)" = paused ] && [ "$(machine_state priya-mac)" = paused ]' 10
 OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
