@@ -182,6 +182,7 @@ pub fn build_manifest(cfg: &Config, clis: &[CliInfo], apps: &[String]) -> Manife
         org_key: !config::read_env_file("org.env").is_empty(),
         requester_profiles: profiles,
         host_account: cfg.sharing.host_account.clone(),
+        personal: cfg.sharing.personal,
     }
 }
 
@@ -189,7 +190,13 @@ pub fn build_manifest(cfg: &Config, clis: &[CliInfo], apps: &[String]) -> Manife
 pub fn level_ready(cfg: &Config, runtime: &Option<String>) -> Result<(), String> {
     match cfg.sharing.level {
         AccessLevel::L3 => Ok(()),
-        AccessLevel::L2 if sandbox::l2_user_exists(&cfg.sharing.l2_user) => Ok(()),
+        AccessLevel::L2 if sandbox::l2_user_exists(&cfg.sharing.l2_user) => {
+            if sandbox::l2_user_in_staff(&cfg.sharing.l2_user) {
+                Err(format!("the hidden user {} is in the staff group and could read your files; run Safe mode setup again", cfg.sharing.l2_user))
+            } else {
+                Ok(())
+            }
+        }
         AccessLevel::L2 => Err(format!("L2 user '{}' does not exist yet: run `idlehands setup-l2`", cfg.sharing.l2_user)),
         AccessLevel::L1 if runtime.is_some() => Ok(()),
         AccessLevel::L1 => Err("L1 needs docker or podman installed".into()),

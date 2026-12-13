@@ -216,6 +216,16 @@ pub async fn run(args: Vec<String>) -> i32 {
             return e.exit_code();
         }
     };
+    // `idlehands machines | head` etc.: a reader that stops early ends the command
+    // quietly (default SIGPIPE), like other CLI tools. Long-running modes keep
+    // ignoring it, so a dropped socket never kills them.
+    #[cfg(unix)]
+    if !matches!(cli.cmd, Cmd::Daemon { .. } | Cmd::Mcp | Cmd::Hook { .. } | Cmd::GuardHook | Cmd::Run { .. }) {
+        // SAFETY: restoring the default disposition of one signal.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match real_main(cli).await {
         Ok(()) => 0,
         Err(e) => {

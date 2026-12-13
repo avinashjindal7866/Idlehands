@@ -40,7 +40,11 @@ ih l2 setup-l2 | grep -E '^\s+sudo ' | sed 's/^ *//' > "$T/setup.sh"
 check "setup prints admin commands" "[ -s $T/setup.sh ]"
 bash -e "$T/setup.sh" >"$T/setup.out" 2>&1 || { cat "$T/setup.out"; }
 check "the hidden user exists" "id idlehands >/dev/null 2>&1"
+if [ "$(uname)" = Darwin ]; then
+  check "the hidden user is not in staff (which can read home folders)" "dsmemberutil checkmembership -U idlehands -G staff | grep -q 'not a member'"
+fi
 check "doctor says L2 is ready" "ih l2 doctor | grep -q 'access level L2 ready'"
+check "a reader that stops early does not crash the CLI" "ih l2 doctor | head -1 >/dev/null; [ \${PIPESTATUS[0]} -ne 101 ]"
 # Something private of the owner's, with ordinary permissions (folder 755, file 644).
 OWNER_DIR="$HOME/ih-owner-project-$PORT"; mkdir -p "$OWNER_DIR"; chmod 755 "$OWNER_DIR"; echo "owner-private-code" > "$OWNER_DIR/secret.txt"
 IDLEHANDS_HOME="$T/l2" "$BIN/idlehands" daemon >"$T/l2.log" 2>&1 &
@@ -79,7 +83,7 @@ PY
   check "with no extra privileges" 'grep -q "0000000000000000" <<<"$OUT"'
   run 'sleep 1; echo done' >/dev/null
   check "its container is removed afterwards" "wait_for '[ -z \"\$(docker ps -aq --filter label=idlehands.worker)\" ]' 15"
-  OUT=$(cd "$REPO" && ih me delegate "x" --machine l1-machine 2>&1; sleep 4; ih me jobs | head -1)
+  OUT=$(cd "$REPO" && ih me delegate "x" --machine priya 2>&1; sleep 4; ih me jobs | head -1)
   check "agent jobs are refused on L1 with a reason" 'grep -q "L2 or L3" <<<"$OUT"'
 else
   echo "  - skipped L1: Docker is not available on this machine"

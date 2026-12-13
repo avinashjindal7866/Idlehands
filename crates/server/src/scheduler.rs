@@ -49,6 +49,9 @@ pub fn ineligible(job: &QueuedJob, m: &MachineView) -> Option<&'static str> {
     if job.origin_device.as_deref() == Some(m.id.as_str()) {
         return Some("this is the machine the job came from");
     }
+    if man.personal && m.user != job.requester {
+        return Some("that machine only runs its owner's jobs");
+    }
     if job.avoid.contains(&m.id) {
         return Some("its owner moved it off that machine");
     }
@@ -219,6 +222,7 @@ mod tests {
             org_key: false,
             requester_profiles: vec![],
             host_account: HostAccountPolicy::default(),
+            personal: false,
         }
     }
 
@@ -307,6 +311,16 @@ mod tests {
         let mut j = job("j", "a", LoginMode::ByoApiKey);
         j.spec.kind = JobKind::Agent { cli: "codex".into(), prompt: "x".into() };
         assert_eq!(ineligible(&j, &machine("m", "r")), Some("agent CLI not installed"));
+    }
+
+    #[test]
+    fn personal_machines_run_only_their_owners_jobs() {
+        let mut m = machine("m", "rahul");
+        m.manifest.as_mut().unwrap().personal = true;
+        assert_eq!(ineligible(&job("j", "avinash", LoginMode::ByoApiKey), &m), Some("that machine only runs its owner's jobs"));
+        let mut own = job("j", "rahul", LoginMode::ByoApiKey);
+        own.origin_device = Some("rahul-laptop".into());
+        assert_eq!(ineligible(&own, &m), None, "the owner's other devices may use it");
     }
 
     #[test]

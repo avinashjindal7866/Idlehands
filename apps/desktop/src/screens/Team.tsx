@@ -36,12 +36,17 @@ function InviteModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
         <>
           <div className="col" style={{ gap: 8 }}>
             <div className="code-box selectable num">{inv.code}</div>
-            <button className="btn" onClick={async () => toast((await copyText(`Join ${team} on Idlehands\nAddress: ${inv.url}\nCode: ${inv.code}`)) ? "Invite copied. Paste it in Slack or email." : "Select the code to copy it")}>
-              <Icon name="copy" size={14} />Copy invite message
-            </button>
+            <div className="row">
+              <button className="btn primary grow" onClick={async () => toast((await copyText(`Join ${team} on Idlehands: ${inv.link}\n(or open Idlehands → Join a team, address ${inv.url}, code ${inv.code})`)) ? "Invite copied. Paste it in Slack or email." : "Select the code to copy it")}>
+                <Icon name="link" size={14} />Copy invite link
+              </button>
+              <button className="btn" onClick={async () => toast((await copyText(inv.code)) ? "Code copied" : "Select the code to copy it")}>
+                <Icon name="copy" size={14} />Code only
+              </button>
+            </div>
           </div>
           <ol className="steps">
-            <li><span>On their computer, install <b>Idlehands</b> and open it.</span></li>
+            <li><span>On their computer, install <b>Idlehands</b>, then click the invite link: the address and code fill in by themselves.</span></li>
             <li><span>Choose <b>Join a team</b>. On the same Wi-Fi, <b>{team}</b> shows up by itself. Elsewhere, they enter <b className="mono selectable">{inv.url}</b>.</span></li>
             <li><span>Type the code. It works once and expires in 24 hours.</span></li>
           </ol>

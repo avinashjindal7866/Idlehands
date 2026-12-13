@@ -38,7 +38,23 @@ export default function Onboarding({ status, onDone }: { status: Status; onDone:
     });
   };
   useEffect(() => {
-    if (step === "join") scan();
+    if (step === "join" && !manual) scan();
+  }, [step]);
+
+  // A clicked invite link (idlehands://join?…) fills in the Join screen.
+  useEffect(() => {
+    if (step === "done") return;
+    const t = window.setInterval(async () => {
+      const l = await api.takeJoinLink().catch(() => null);
+      if (l) {
+        setManual(true);
+        setAddress(l.url);
+        setCode(formatCode(l.code));
+        setStep("join");
+        toast("Invite link opened: check the details and choose how jobs run here");
+      }
+    }, 800);
+    return () => window.clearInterval(t);
   }, [step]);
 
   const run = async (f: () => Promise<void>) => {

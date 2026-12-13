@@ -43,6 +43,10 @@ export default function SettingsScreen({ ctx }: { ctx: Ctx }) {
                 <Switch label="Lend spare power" on={s.enabled} onChange={(v) => save({ ...s, enabled: v })} />
               </div>
               <div className="set-row">
+                <div className="grow"><h3>Only my own jobs</h3><p>A personal machine: it runs work you send from your other computers, never teammates' jobs.</p></div>
+                <Switch label="Only my own jobs" on={s.personal} onChange={(v) => save({ ...s, personal: v })} />
+              </div>
+              <div className="set-row">
                 <div className="grow">
                   <h3>Keep for myself</h3>
                   <p>If your own work needs more than this for 30 seconds, borrowed jobs move to another machine with their progress.</p>

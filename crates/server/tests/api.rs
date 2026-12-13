@@ -50,6 +50,7 @@ fn manifest() -> Manifest {
         org_key: true,
         requester_profiles: vec![],
         host_account: HostAccountPolicy::default(),
+        personal: false,
     }
 }
 

@@ -28,6 +28,9 @@
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "deep-link": { "desktop": { "schemes": ["idlehands"] } }
+  },
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],

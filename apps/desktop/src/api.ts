@@ -116,6 +116,7 @@ export interface FoundTeam {
 
 export interface Settings {
   enabled: boolean;
+  personal: boolean;
   level: Level;
   owner_reserve_pct: number;
   battery_floor_pct: number | null;
@@ -137,6 +138,7 @@ export interface Invite {
   code: string;
   expires_ms: number;
   url: string;
+  link: string;
 }
 
 export interface Message {
@@ -179,6 +181,7 @@ export const api = {
   confirm: (id: string, proceed: boolean) => call<void>("confirm", { id, proceed }),
   apply: (id: string, folder: string) => call<{ files: number; folder: string }>("apply", { id, folder }),
   invite: (name: string) => call<Invite>("invite", { name }),
+  takeJoinLink: () => call<{ url: string; code: string } | null>("take_join_link"),
   messages: () => call<Message[]>("messages"),
   sendMessage: (to: string, text: string) => call<void>("send_message", { to, text }),
   settings: () => call<SettingsView>("settings"),
@@ -273,7 +276,7 @@ const mockMessages: Message[] = [
 ];
 
 let mockSettings: SettingsView = {
-  enabled: true, level: "L2", owner_reserve_pct: 40, battery_floor_pct: 30, max_job_minutes: 120,
+  enabled: true, personal: false, level: "L2", owner_reserve_pct: 40, battery_floor_pct: 30, max_job_minutes: 120,
   host_account_enabled: true, host_account_users: ["rahul", "priya"], host_account_daily_limit: 5,
   default_login: "host_account", l2_ready: true, l1_runtime: "docker", work_root: "/Users/Shared/idlehands",
 };
@@ -325,7 +328,7 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
     case "send_agent":
       return "job-7k2m9qxa";
     case "invite":
-      return { user: String(args?.name ?? "rahul"), code: "K7Q2M-XD9PA", expires_ms: now + 86_400_000, url: "http://192.168.0.113:8787" } satisfies Invite;
+      return { user: String(args?.name ?? "rahul"), code: "K7Q2M-XD9PA", expires_ms: now + 86_400_000, url: "http://192.168.0.113:8787", link: "idlehands://join?url=http%3A%2F%2F192.168.0.113%3A8787&code=K7Q2M-XD9PA" } satisfies Invite;
     case "messages":
       return mockMessages;
     case "settings":

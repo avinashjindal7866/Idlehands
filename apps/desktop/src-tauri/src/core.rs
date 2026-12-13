@@ -74,6 +74,9 @@ pub struct Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub enabled: bool,
+    /// Only my own jobs (a personal machine).
+    #[serde(default)]
+    pub personal: bool,
     pub level: AccessLevel,
     pub owner_reserve_pct: f32,
     pub battery_floor_pct: Option<f32>,
@@ -98,6 +101,7 @@ impl Settings {
         let s = &c.sharing;
         Settings {
             enabled: s.enabled,
+            personal: s.personal,
             level: s.level,
             owner_reserve_pct: s.owner_reserve_pct,
             battery_floor_pct: s.battery_floor_pct,
@@ -130,6 +134,7 @@ impl Settings {
     pub fn apply_to(&self, c: &mut Config) {
         let s = &mut c.sharing;
         s.enabled = self.enabled;
+        s.personal = self.personal;
         s.level = self.level;
         s.owner_reserve_pct = self.owner_reserve_pct;
         s.battery_floor_pct = self.battery_floor_pct;
@@ -230,6 +235,8 @@ pub struct Core {
     sampler_started: Mutex<bool>,
     /// Teammates' jobs running on this machine right now (from the last overview).
     here: Mutex<Vec<Value>>,
+    /// A clicked invite link waiting for the Join screen.
+    join_link: Mutex<Option<(String, String)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -569,6 +576,21 @@ impl Core {
         .await
     }
 
+    /// Remember a clicked invite link. Returns false if it is not a valid one.
+    pub fn offer_join_link(&self, link: &str) -> bool {
+        match parse_join_link(link) {
+            Some(j) => {
+                *lock(&self.join_link) = Some(j);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn take_join_link(&self) -> Option<(String, String)> {
+        lock(&self.join_link).take()
+    }
+
     /// Jobs on this machine, as of the last overview.
     pub fn running_here(&self) -> Vec<Value> {
         lock(&self.here).clone()
@@ -611,7 +633,8 @@ impl Core {
         let cfg = Config::load()?;
         let v: Value = client(&cfg).post("/v1/invites", &json!({ "user": name.trim().to_lowercase().replace(' ', "-") })).await?;
         let url = self.status().team_url.unwrap_or(cfg.server);
-        Ok(json!({ "user": v["user"], "code": v["code"], "expires_ms": v["expires_ms"], "url": url }))
+        let link = join_link(&url, v["code"].as_str().unwrap_or(""));
+        Ok(json!({ "user": v["user"], "code": v["code"], "expires_ms": v["expires_ms"], "url": url, "link": link }))
     }
 
     pub async fn messages(&self) -> Result<Value> {
@@ -697,6 +720,57 @@ impl Core {
         }
         Ok(())
     }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `idlehands://join?url=…&code=…` → (team address, code).
+pub fn parse_join_link(link: &str) -> Option<(String, String)> {
+    let rest = link.strip_prefix("idlehands://join")?;
+    let query = rest.trim_start_matches('/').strip_prefix('?')?;
+    let (mut url, mut code) = (None, None);
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        match k {
+            "url" => url = Some(percent_decode(v)),
+            "code" => code = Some(percent_decode(v)),
+            _ => {}
+        }
+    }
+    let url = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    let code = code.filter(|c| c.chars().filter(|x| x.is_ascii_alphanumeric()).count() == 10)?;
+    Some((url, code))
+}
+
+/// The link teammates click to join (shown with the invite code).
+pub fn join_link(url: &str, code: &str) -> String {
+    let enc: String = url
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    format!("idlehands://join?url={enc}&code={code}")
 }
 
 /// The setup commands as one admin shell script (the prompt already runs as root).
@@ -787,6 +861,17 @@ mod tests {
         let s = l2_admin_script(&["sudo mkdir -p /x".into(), "echo 'a ALL=(b) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/idlehands".into()]);
         assert_eq!(s, "mkdir -p /x && echo 'a ALL=(b) NOPASSWD: ALL' | tee /etc/sudoers.d/idlehands");
         assert_eq!(applescript_escape(r#"say "hi" \ there"#), r#"say \"hi\" \\ there"#);
+    }
+
+    #[test]
+    fn invite_links_round_trip_and_reject_junk() {
+        let l = join_link("http://192.168.0.113:8787", "K7Q2M-XD9PA");
+        assert_eq!(l, "idlehands://join?url=http%3A%2F%2F192.168.0.113%3A8787&code=K7Q2M-XD9PA");
+        assert_eq!(parse_join_link(&l), Some(("http://192.168.0.113:8787".into(), "K7Q2M-XD9PA".into())));
+        assert_eq!(parse_join_link("idlehands://join/?code=K7Q2MXD9PA&url=https://team.example.com").unwrap().0, "https://team.example.com");
+        for bad in ["idlehands://join?url=file%3A%2F%2F%2Fetc&code=K7Q2M-XD9PA", "idlehands://join?url=http%3A%2F%2Fx&code=ABC", "https://evil/join", "idlehands://join", "idlehands://join?url=http%3A%2F%2Fx%25"] {
+            assert!(parse_join_link(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct Sharing {
     /// How long the owner must need the power before borrowed jobs hand off.
     #[serde(default = "default_preempt_secs")]
     pub preempt_after_secs: u64,
+    /// Lend only to my own jobs (a personal machine), never teammates'.
+    #[serde(default)]
+    pub personal: bool,
     /// Where job folders live (default: /Users/Shared/idlehands for L2, ~/.idlehands/work otherwise).
     #[serde(default)]
     pub work_root: Option<PathBuf>,
@@ -78,6 +81,7 @@ impl Default for Sharing {
             l2_user: "idlehands".into(),
             l1_image: "node:22-bookworm".into(),
             warm_repos: vec![],
+            personal: false,
             max_job_minutes: 120,
             preempt_after_secs: 30,
             work_root: None,

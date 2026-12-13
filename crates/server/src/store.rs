@@ -1292,6 +1292,7 @@ mod tests {
             org_key,
             requester_profiles: vec![],
             host_account: HostAccountPolicy::default(),
+            personal: false,
         }
     }
 

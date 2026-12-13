@@ -65,6 +65,9 @@ pub struct Manifest {
     pub org_key: bool,
     pub requester_profiles: Vec<String>,
     pub host_account: HostAccountPolicy,
+    /// Runs only its owner's jobs (a personal machine), never teammates'.
+    #[serde(default)]
+    pub personal: bool,
 }
 
 /// Live load signals, sampled every few seconds.

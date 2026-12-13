@@ -127,6 +127,16 @@ pub fn job_has(level: AccessLevel, prog: &str) -> bool {
     }
 }
 
+/// On macOS, is the hidden user (wrongly) in `staff`, which can read home folders?
+pub fn l2_user_in_staff(user: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("dsmemberutil")
+            .args(["checkmembership", "-U", user, "-G", "staff"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("is a member"))
+            .unwrap_or(false)
+}
+
 /// Does the hidden L2 user exist on this machine?
 pub fn l2_user_exists(user: &str) -> bool {
     std::process::Command::new("id").arg(user).output().map(|o| o.status.success()).unwrap_or(false)
@@ -137,7 +147,11 @@ pub fn l2_setup_commands(user: &str, work_root: &Path, owner: &str) -> Vec<Strin
     let w = work_root.display();
     if cfg!(target_os = "macos") {
         vec![
+            // Its own group, not `staff`: home folders are readable by staff, and the
+            // hidden user must not be able to read the owner's files.
+            format!("sudo dseditgroup -o create -r 'Idlehands jobs' {user}"),
             format!("sudo sysadminctl -addUser {user} -fullName 'Idlehands jobs' -shell /usr/bin/false -home /var/empty"),
+            format!("sudo dscl . -create /Users/{user} PrimaryGroupID \"$(dscl . -read /Groups/{user} PrimaryGroupID | awk '{{print $2}}')\""),
             format!("sudo dscl . -create /Users/{user} IsHidden 1"),
             format!("sudo mkdir -p {w} && sudo chown {owner}:staff {w} && sudo chmod 1777 {w}"),
             format!("echo '{owner} ALL=({user}) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/idlehands && sudo chmod 440 /etc/sudoers.d/idlehands"),
@@ -230,5 +244,9 @@ mod tests {
         let cmds = l2_setup_commands("idlehands", Path::new("/Users/Shared/idlehands"), "avinash");
         assert!(cmds.iter().any(|c| c.contains("idlehands")));
         assert!(cmds.iter().any(|c| c.contains("sudoers.d")));
+        if cfg!(target_os = "macos") {
+            assert!(cmds.iter().any(|c| c.contains("dseditgroup -o create")), "its own group");
+            assert!(cmds.iter().any(|c| c.contains("PrimaryGroupID")), "not staff");
+        }
     }
 }

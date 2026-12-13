@@ -74,6 +74,11 @@ check "jobs get the login shell's PATH (tools from ~/.zshrc)" 'grep -q tool-from
 check "and its other settings (e.g. Java certificate options)" 'grep -q "jto=-Dfrom.login.shell=1" <<<"$OUT"'
 check "the app logged that it loaded them" "grep -q 'login shell environment loaded' $A/logs/app.log"
 
+echo "invite links"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null
+open -g "idlehands://join?url=http%3A%2F%2F127.0.0.1%3A9&code=ABCDE-FGHJK" 2>/dev/null
+check "a clicked idlehands:// invite link reaches the app" "wait_for \"grep -q 'join link received' $A/logs/app.log\" 15"
+
 echo "single instance and clean shutdown"
 IDLEHANDS_HOME="$A" "$EXE" --background >/dev/null 2>&1 & SECOND=$!
 sleep 4

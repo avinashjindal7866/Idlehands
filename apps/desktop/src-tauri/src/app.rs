@@ -92,6 +92,11 @@ async fn save_results(core: State<'_, Arc<Core>>, id: String, folder: String) ->
 }
 
 #[tauri::command]
+fn take_join_link(core: State<'_, Arc<Core>>) -> Option<Value> {
+    core.take_join_link().map(|(url, code)| json!({ "url": url, "code": code }))
+}
+
+#[tauri::command]
 async fn evict(core: State<'_, Arc<Core>>, id: String) -> Res<()> {
     core.evict(&id).await.map_err(e)
 }
@@ -315,21 +320,58 @@ fn spawn_watchers(app: AppHandle, core: Arc<Core>) {
     });
 }
 
+/// A clicked `idlehands://join…` link: open the Join screen with it filled in.
+fn handle_link(app: &AppHandle, link: &str) {
+    let Some(core) = app.try_state::<Arc<Core>>() else { return };
+    tracing::info!("join link received");
+    if core.status().setup {
+        notify(app, "Already on a team", "This Mac is already on a team. Leave it in Settings to join another.");
+    } else if core.offer_join_link(link) {
+        show_main(app);
+    } else {
+        notify(app, "That invite link doesn't look right", "Ask for a new invite.");
+    }
+}
+
 pub fn run(background: bool) {
     let core = Core::new();
     let boot_core = core.clone();
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A link clicked while the app runs arrives as an argument (Windows/Linux).
+            match args.iter().find(|a| a.starts_with("idlehands://")) {
+                Some(link) => handle_link(app, link),
+                None => show_main(app),
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(core)
         .invoke_handler(tauri::generate_handler![
-            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, evict, invite,
+            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, evict, take_join_link, invite,
             messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
         ])
         .setup(move |app| {
             build_tray(app.handle())?;
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let h = app.handle().clone();
+                app.deep_link().on_open_url(move |ev| {
+                    for u in ev.urls() {
+                        handle_link(&h, u.as_str());
+                    }
+                });
+                // Opened by clicking a link.
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for u in urls {
+                        handle_link(app.handle(), u.as_str());
+                    }
+                }
+                #[cfg(any(target_os = "linux", windows))]
+                let _ = app.deep_link().register_all();
+            }
             let handle = app.handle().clone();
             let c = boot_core.clone();
             tokio::spawn(async move {
