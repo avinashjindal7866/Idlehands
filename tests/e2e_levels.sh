@@ -100,6 +100,18 @@ else
   echo "  - skipped L1: Docker is not available on this machine"
 fi
 
+echo "login service (LaunchAgent / systemd --user)"
+pkill -f "idlehands daemon" 2>/dev/null; sleep 1
+pair svc neha svc-machine L3
+if OUT=$(IDLEHANDS_HOME="$T/svc" "$BIN/idlehands" service install 2>&1); then
+  check "the service starts the daemon" "wait_for 'ih me machines | grep -q \"svc-machine.*sharing\"' 40"
+  check "service status says running" "IDLEHANDS_HOME=$T/svc $BIN/idlehands service status | grep -q running"
+  IDLEHANDS_HOME="$T/svc" "$BIN/idlehands" service uninstall >/dev/null
+  check "uninstall stops it" "wait_for '! pgrep -f \"$BIN/idlehands daemon --login-env\" >/dev/null' 20"
+else
+  echo "  - skipped: no user service manager here ($OUT)"
+fi
+
 echo; echo "passed $PASS, failed $FAIL"
 for f in "${FAILED[@]:-}"; do [ -n "$f" ] && echo "  failed: $f"; done
 if [ $FAIL -ne 0 ]; then tail -n 30 "$T"/*.log; fi

@@ -83,6 +83,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/blobs", post(blob_put).layer(DefaultBodyLimit::max(512 * 1024 * 1024)))
         .route("/v1/blobs/{id}", get(blob_get))
         .route("/v1/usage", get(usage))
+        .route("/v1/audit", get(audit))
         .with_state(state)
 }
 
@@ -410,9 +411,29 @@ async fn blob_get(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>)
     Ok(([("content-type", "application/octet-stream")], bytes).into_response())
 }
 
-async fn usage(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
+#[derive(Deserialize)]
+struct AuditQ {
+    limit: Option<usize>,
+    before: Option<i64>,
+}
+
+async fn audit(State(s): State<Shared>, h: HeaderMap, Query(q): Query<AuditQ>) -> Res<Value> {
+    let d = auth(&s, &h)?;
+    let st = store(&s);
+    if !st.is_admin(&d.user)? {
+        return Err(ApiErr::new(403, "only team admins can read the audit log").into());
+    }
+    Ok(Json(serde_json::to_value(st.audit_log(q.limit.unwrap_or(200), q.before)?).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct MonthQ {
+    month: Option<String>,
+}
+
+async fn usage(State(s): State<Shared>, h: HeaderMap, Query(q): Query<MonthQ>) -> Res<Value> {
     auth(&s, &h)?;
-    Ok(Json(serde_json::to_value(store(&s).usage()?).unwrap_or_default()))
+    Ok(Json(serde_json::to_value(store(&s).usage(q.month.as_deref())?).unwrap_or_default()))
 }
 
 #[cfg(test)]

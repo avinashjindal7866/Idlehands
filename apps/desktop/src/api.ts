@@ -141,6 +141,15 @@ export interface Invite {
   link: string;
 }
 
+export interface PersonUsage {
+  name: string;
+  borrowed_jobs: number;
+  borrowed_minutes: number;
+  lent_jobs: number;
+  lent_minutes: number;
+  cost_usd: number;
+}
+
 export interface Message {
   id: number;
   at_ms: number;
@@ -183,6 +192,8 @@ export const api = {
   invite: (name: string) => call<Invite>("invite", { name }),
   takeJoinLink: () => call<{ url: string; code: string } | null>("take_join_link"),
   messages: () => call<Message[]>("messages"),
+  audit: () => call<{ id: number; at_ms: number; actor: string; action: string; target: string; detail: string }[]>("audit"),
+  usage: (month: string | null) => call<{ month: string | null; people: PersonUsage[] }>("usage", { month }),
   sendMessage: (to: string, text: string) => call<void>("send_message", { to, text }),
   settings: () => call<SettingsView>("settings"),
   saveSettings: (settings: Settings) => call<void>("save_settings", { settings }),
@@ -331,6 +342,24 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
       return { user: String(args?.name ?? "rahul"), code: "K7Q2M-XD9PA", expires_ms: now + 86_400_000, url: "http://192.168.0.113:8787", link: "idlehands://join?url=http%3A%2F%2F192.168.0.113%3A8787&code=K7Q2M-XD9PA" } satisfies Invite;
     case "messages":
       return mockMessages;
+    case "audit":
+      return [
+        { id: 5, at_ms: now - 4 * 60_000, actor: "avinash", action: "secrets_sent", target: "job-7k2m9qxa", detail: "DATABASE_URL sealed to rahul-mbp" },
+        { id: 4, at_ms: now - 40 * 60_000, actor: "rahul", action: "moved_off", target: "job-q1x9", detail: "rahul-mbp" },
+        { id: 3, at_ms: now - 3 * 3600_000, actor: "priya", action: "used_host_account", target: "job-h2n7v5rd", detail: "neha's AI account on build-box" },
+        { id: 2, at_ms: now - 26 * 3600_000, actor: "neha", action: "machine_joined", target: "build-box-linux", detail: "build-box" },
+        { id: 1, at_ms: now - 27 * 3600_000, actor: "avinash", action: "invited", target: "neha", detail: "one-time code, 24 h" },
+      ];
+    case "usage":
+      return {
+        month: (args?.month as string) ?? null,
+        people: [
+          { name: "avinash", borrowed_jobs: 23, borrowed_minutes: 412, lent_jobs: 9, lent_minutes: 137, cost_usd: 6.4 },
+          { name: "neha", borrowed_jobs: 4, borrowed_minutes: 51, lent_jobs: 31, lent_minutes: 655, cost_usd: 0.9 },
+          { name: "priya", borrowed_jobs: 11, borrowed_minutes: 190, lent_jobs: 6, lent_minutes: 88, cost_usd: 3.1 },
+          { name: "rahul", borrowed_jobs: 8, borrowed_minutes: 122, lent_jobs: 20, lent_minutes: 340, cost_usd: 2.2 },
+        ],
+      };
     case "settings":
       return mockSettings;
     case "save_settings":

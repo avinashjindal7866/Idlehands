@@ -637,6 +637,20 @@ impl Core {
         Ok(json!({ "user": v["user"], "code": v["code"], "expires_ms": v["expires_ms"], "url": url, "link": link }))
     }
 
+    pub async fn usage(&self, month: Option<String>) -> Result<Value> {
+        let cfg = Config::load()?;
+        let path = match month.filter(|m| !m.is_empty()) {
+            Some(m) => format!("/v1/usage?month={m}"),
+            None => "/v1/usage".into(),
+        };
+        client(&cfg).get(&path).await
+    }
+
+    pub async fn audit(&self) -> Result<Value> {
+        let cfg = Config::load()?;
+        client(&cfg).get("/v1/audit?limit=100").await
+    }
+
     pub async fn messages(&self) -> Result<Value> {
         let cfg = Config::load()?;
         let v: Vec<Value> = client(&cfg).get("/v1/inbox?since=0&limit=500").await?;

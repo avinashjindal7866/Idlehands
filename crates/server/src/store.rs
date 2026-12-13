@@ -139,9 +139,58 @@ pub struct Finding {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct UsageReport {
+    /// "2026-12", or None for all time.
+    pub month: Option<String>,
     pub by_requester: Vec<UsageRow>,
     pub by_login: Vec<UsageRow>,
     pub lent_by_machine: Vec<UsageRow>,
+    /// Each person's give and take: what they borrowed, what their machines lent.
+    pub people: Vec<PersonUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at_ms: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PersonUsage {
+    pub name: String,
+    pub borrowed_jobs: i64,
+    pub borrowed_minutes: f64,
+    pub lent_jobs: i64,
+    pub lent_minutes: f64,
+    pub cost_usd: f64,
+}
+
+fn j_once_note(j: &Option<JobRow>) -> &str {
+    j.as_ref().and_then(|j| j.once_pending.as_deref()).unwrap_or("")
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// "2026-12" → [start, end) in ms, UTC.
+pub fn month_range(month: &str) -> Option<(u64, u64)> {
+    let (y, m) = month.split_once('-')?;
+    let (y, m): (i64, i64) = (y.parse().ok()?, m.parse().ok()?);
+    if !(1..=12).contains(&m) || !(1970..=9999).contains(&y) || month.len() != 7 {
+        return None;
+    }
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    Some(((days_from_civil(y, m, 1) * 86_400_000) as u64, (days_from_civil(ny, nm, 1) * 86_400_000) as u64))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,6 +281,9 @@ CREATE TABLE IF NOT EXISTS secret_requests(
 CREATE TABLE IF NOT EXISTS host_usage(
   device_id TEXT NOT NULL, day INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(device_id, day));
 CREATE TABLE IF NOT EXISTS team(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  target TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evictions(
   job_id TEXT NOT NULL, device_id TEXT NOT NULL, by_user TEXT NOT NULL, at_ms INTEGER NOT NULL,
   delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job_id, device_id));
@@ -256,6 +308,27 @@ impl Store {
             conn.execute_batch("ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0")?;
         }
         Ok(Self { conn, offline_ms: 90_000, default_limit: 3 })
+    }
+
+    // ---------- audit ----------
+
+    /// Record something an admin may need to account for later. Never fails the action.
+    fn audit(&self, now: u64, actor: &str, action: &str, target: &str, detail: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO audit(at_ms, actor, action, target, detail) VALUES (?1,?2,?3,?4,?5)",
+            params![now as i64, actor, action, target, detail],
+        );
+    }
+
+    /// Newest first. Admins only (checked by the caller).
+    pub fn audit_log(&self, limit: usize, before: Option<i64>) -> R<Vec<AuditEntry>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, at_ms, actor, action, target, detail FROM audit WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![before.unwrap_or(i64::MAX), limit.min(1000) as i64], |r| {
+            Ok(AuditEntry { id: r.get(0)?, at_ms: r.get::<_, i64>(1)? as u64, actor: r.get(2)?, action: r.get(3)?, target: r.get(4)?, detail: r.get(5)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     // ---------- team ----------
@@ -288,6 +361,7 @@ impl Store {
     pub fn set_admin(&self, user: &str, admin: bool, now: u64) -> R<()> {
         self.ensure_user(user, now)?;
         self.conn.execute("UPDATE users SET admin=?2 WHERE name=?1", params![user, admin as i64])?;
+        self.audit(now, "server", if admin { "made_admin" } else { "removed_admin" }, user, "");
         Ok(())
     }
 
@@ -313,7 +387,9 @@ impl Store {
         if !self.is_admin(inviter)? {
             return Err(ApiErr::new(403, "only team admins can invite people"));
         }
-        self.create_invite(user, ttl_ms, now)
+        let code = self.create_invite(user, ttl_ms, now)?;
+        self.audit(now, inviter, "invited", user, "one-time code, 24 h");
+        Ok(code)
     }
 
     /// After a coordinator restart, give every machine a fresh heartbeat window
@@ -380,6 +456,7 @@ impl Store {
             "INSERT INTO devices(id, user, name, token_hash, public_key, created_ms) VALUES (?1,?2,?3,?4,?5,?6)",
             params![device_id, user, device_name, sha256_hex(&token), public_key, now as i64],
         )?;
+        self.audit(now, &user, "machine_joined", &device_id, device_name);
         Ok(Paired { device_id, token, user })
     }
 
@@ -621,6 +698,7 @@ impl Store {
                  ON CONFLICT(device_id, day) DO UPDATE SET count=count+1",
                 params![dev.id, day_of(now)],
             )?;
+            self.audit(now, &j.requester, "used_host_account", &j.id, &format!("{}'s AI account on {}", dev.user, dev.name));
         }
         let verb = if j.epoch > 1 { "resumed" } else { "started" };
         self.post_message("idlehands", &j.requester, "job", &format!("{} {verb} on {}", j.id, dev.name), Some(&j.id), now)?;
@@ -926,6 +1004,7 @@ impl Store {
             "INSERT OR REPLACE INTO evictions(job_id, device_id, by_user, at_ms, delivered) VALUES (?1, ?2, ?3, ?4, 0)",
             params![job_id, machine, dev.user, now as i64],
         )?;
+        self.audit(now, &dev.user, "moved_off", job_id, &self.device_name(&machine)?);
         Ok(())
     }
 
@@ -941,6 +1020,7 @@ impl Store {
             "UPDATE jobs SET status='cancelled', finished_ms=?2 WHERE id=?1",
             params![job_id, now as i64],
         )?;
+        self.audit(now, user, "cancelled", job_id, "");
         Ok(())
     }
 
@@ -969,6 +1049,7 @@ impl Store {
                 params![job_id, now as i64],
             )?;
         }
+        self.audit(now, user, if proceed { "confirmed_once_only" } else { "declined_once_only" }, job_id, j_once_note(&self.job(job_id)?));
         Ok(())
     }
 
@@ -995,6 +1076,15 @@ impl Store {
         if n == 0 {
             return Err(ApiErr::new(404, "no pending secret request for this job"));
         }
+        let (worker, names): (String, String) = self
+            .conn
+            .query_row("SELECT worker_device, names_json FROM secret_requests WHERE job_id=?1 AND requester=?2", params![job_id, dev.user], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap_or_default();
+        let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
+        let worker = self.device_name(&worker)?;
+        self.audit(now_ms(), &dev.user, "secrets_sent", job_id, &format!("{} sealed to {worker}", names.join(", ")));
         Ok(())
     }
 
@@ -1200,22 +1290,56 @@ impl Store {
 
     // ---------- usage (phase 2) ----------
 
-    pub fn usage(&self) -> R<UsageReport> {
+    pub fn usage(&self, month: Option<&str>) -> R<UsageReport> {
+        let (from, to) = match month {
+            Some(m) => month_range(m).ok_or_else(|| ApiErr::new(400, "month must look like 2026-12"))?,
+            None => (0, u64::MAX / 2),
+        };
+        let (from, to) = (from as i64, to as i64);
         let q = |sql: &str| -> R<Vec<UsageRow>> {
             let mut st = self.conn.prepare(sql)?;
-            let rows = st.query_map([], |r| {
+            let rows = st.query_map(params![from, to], |r| {
                 Ok(UsageRow { key: r.get(0)?, jobs: r.get(1)?, cost_usd: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0) })
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
+        const IN: &str = "j.created_ms >= ?1 AND j.created_ms < ?2";
+        let mins = "COALESCE(SUM(CASE WHEN j.started_ms IS NOT NULL AND j.finished_ms IS NOT NULL THEN (j.finished_ms - j.started_ms) / 60000.0 END), 0)";
+        let mut people: Vec<PersonUsage> = vec![];
+        {
+            let mut st = self.conn.prepare(&format!(
+                "SELECT u.name,
+                   (SELECT COUNT(*) FROM jobs j WHERE j.requester=u.name AND {IN}),
+                   (SELECT {mins} FROM jobs j WHERE j.requester=u.name AND {IN}),
+                   (SELECT COUNT(*) FROM jobs j WHERE j.ran_on_user=u.name AND j.requester!=u.name AND {IN}),
+                   (SELECT {mins} FROM jobs j WHERE j.ran_on_user=u.name AND j.requester!=u.name AND {IN}),
+                   (SELECT COALESCE(SUM(j.cost_usd), 0) FROM jobs j WHERE j.requester=u.name AND {IN})
+                 FROM users u ORDER BY u.name"
+            ))?;
+            let rows = st.query_map(params![from, to], |r| {
+                Ok(PersonUsage {
+                    name: r.get(0)?,
+                    borrowed_jobs: r.get(1)?,
+                    borrowed_minutes: r.get(2)?,
+                    lent_jobs: r.get(3)?,
+                    lent_minutes: r.get(4)?,
+                    cost_usd: r.get(5)?,
+                })
+            })?;
+            for p in rows {
+                people.push(p?);
+            }
+        }
         Ok(UsageReport {
-            by_requester: q("SELECT requester, COUNT(*), SUM(cost_usd) FROM jobs GROUP BY requester ORDER BY 2 DESC")?,
-            by_login: q("SELECT login, COUNT(*), SUM(cost_usd) FROM jobs GROUP BY login ORDER BY 2 DESC")?,
-            lent_by_machine: q(
+            month: month.map(str::to_string),
+            by_requester: q(&format!("SELECT requester, COUNT(*), SUM(cost_usd) FROM jobs j WHERE {IN} GROUP BY requester ORDER BY 2 DESC"))?,
+            by_login: q(&format!("SELECT login, COUNT(*), SUM(cost_usd) FROM jobs j WHERE {IN} GROUP BY login ORDER BY 2 DESC"))?,
+            lent_by_machine: q(&format!(
                 "SELECT COALESCE(d.name, j.previous_machine), COUNT(*), SUM(j.cost_usd) FROM jobs j
                  LEFT JOIN devices d ON d.id = COALESCE(j.machine, j.previous_machine)
-                 WHERE j.ran_on_user IS NOT NULL AND j.ran_on_user != j.requester GROUP BY 1 ORDER BY 2 DESC",
-            )?,
+                 WHERE j.ran_on_user IS NOT NULL AND j.ran_on_user != j.requester AND {IN} GROUP BY 1 ORDER BY 2 DESC"
+            ))?,
+            people,
         })
     }
 
@@ -1707,11 +1831,62 @@ mod tests {
         let id = s.submit(&me, cmd_spec(), 10).unwrap();
         hb(&s, &a, 20, vec![]);
         s.post_events(&a, &id, 1, &[ev(&id, 1, 1, finished(true))], 30).unwrap();
-        let u = s.usage().unwrap();
+        let u = s.usage(None).unwrap();
         assert_eq!(u.by_requester[0].key, "avinash");
         assert_eq!(u.by_requester[0].cost_usd, 0.5);
         assert_eq!(u.by_login[0].key, "org_key");
         assert_eq!(u.lent_by_machine[0].key, "rahul-mac");
+        let me_row = u.people.iter().find(|p| p.name == "avinash").unwrap();
+        let rahul = u.people.iter().find(|p| p.name == "rahul").unwrap();
+        assert_eq!((me_row.borrowed_jobs, me_row.lent_jobs, me_row.cost_usd), (1, 0, 0.5));
+        assert_eq!((rahul.borrowed_jobs, rahul.lent_jobs), (0, 1), "rahul's machine lent it");
+        assert!(rahul.lent_minutes >= 0.0);
+    }
+
+    #[test]
+    fn audit_log_records_what_admins_account_for() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_admin("avinash", true, 1).unwrap();
+        let me = device(&s, "avinash", "mine");
+        let code = s.invite_by("avinash", "rahul", 60_000, 2).unwrap();
+        let rahul = s.auth(&s.pair(&code, "rahul-mac", KEY, 3).unwrap().token).unwrap().unwrap();
+        let mut spec = cmd_spec();
+        spec.secret_names = vec!["DB_URL".into()];
+        spec.needs.machine = Some(rahul.id.clone());
+        let id = s.submit(&me, spec, 4).unwrap();
+        hb(&s, &rahul, 5, vec![]);
+        s.secret_request(&rahul, &id, 1, KEY).unwrap();
+        s.secret_delivery(&me, &id, "sealed-bytes").unwrap();
+        s.evict(&rahul, &id, 7).unwrap();
+        let id2 = s.submit(&me, cmd_spec(), 8).unwrap();
+        s.cancel("avinash", &id2, 9).unwrap();
+        let log = s.audit_log(50, None).unwrap();
+        let actions: Vec<&str> = log.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, vec!["cancelled", "moved_off", "secrets_sent", "machine_joined", "invited", "machine_joined", "made_admin"]);
+        let secrets = log.iter().find(|e| e.action == "secrets_sent").unwrap();
+        assert_eq!((secrets.actor.as_str(), secrets.target.as_str()), ("avinash", id.as_str()));
+        assert_eq!(secrets.detail, "DB_URL sealed to rahul-mac", "which secret, to which machine; never its value");
+        assert!(!log.iter().any(|e| e.detail.contains("sealed-bytes")));
+        assert_eq!(s.audit_log(2, None).unwrap().len(), 2);
+        assert_eq!(s.audit_log(50, Some(log[1].id)).unwrap()[0].id, log[2].id, "paging");
+    }
+
+    #[test]
+    fn usage_by_month() {
+        assert_eq!(month_range("1970-01"), Some((0, 31 * 86_400_000)));
+        assert_eq!(month_range("2024-02").map(|(a, b)| (b - a) / 86_400_000), Some(29), "leap year");
+        assert_eq!(month_range("2026-12").unwrap().1, month_range("2027-01").unwrap().0);
+        for bad in ["2026-13", "2026-1", "26-12", "x", "2026-00"] {
+            assert!(month_range(bad).is_none(), "{bad}");
+        }
+        let s = Store::open_in_memory().unwrap();
+        let me = device(&s, "avinash", "mine");
+        let (dec, _) = month_range("2026-12").unwrap();
+        s.submit(&me, cmd_spec(), dec + 1000).unwrap();
+        s.submit(&me, cmd_spec(), dec - 1000).unwrap(); // November
+        assert_eq!(s.usage(Some("2026-12")).unwrap().people.iter().find(|p| p.name == "avinash").unwrap().borrowed_jobs, 1);
+        assert_eq!(s.usage(None).unwrap().people.iter().find(|p| p.name == "avinash").unwrap().borrowed_jobs, 2);
+        assert_eq!(s.usage(Some("nope")).unwrap_err().status, 400);
     }
 
     #[test]

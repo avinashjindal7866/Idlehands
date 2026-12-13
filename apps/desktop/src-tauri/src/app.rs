@@ -107,6 +107,16 @@ async fn invite(core: State<'_, Arc<Core>>, name: String) -> Res<Value> {
 }
 
 #[tauri::command]
+async fn usage(core: State<'_, Arc<Core>>, month: Option<String>) -> Res<Value> {
+    core.usage(month).await.map_err(e)
+}
+
+#[tauri::command]
+async fn audit(core: State<'_, Arc<Core>>) -> Res<Value> {
+    core.audit().await.map_err(e)
+}
+
+#[tauri::command]
 async fn messages(core: State<'_, Arc<Core>>) -> Res<Value> {
     core.messages().await.map_err(e)
 }
@@ -351,7 +361,7 @@ pub fn run(background: bool) {
         .manage(core)
         .invoke_handler(tauri::generate_handler![
             status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, evict, take_join_link, invite,
-            messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
+            usage, audit, messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
         ])
         .setup(move |app| {
             build_tray(app.handle())?;

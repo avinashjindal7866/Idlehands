@@ -118,6 +118,6 @@ if [ "${AGENT:-0}" = "1" ] && command -v claude >/dev/null; then
   check "the command ran as a job on a teammate's machine" "[ \$(ih me jobs | wc -l) -gt $BEFORE ] && ih me jobs | head -1 | grep -qE 'done on (rahul|priya)-mac'"
 fi
 
-check "usage report attributes jobs" "ih me usage | grep -q '\"key\": \"avinash\"'"
+check "usage report attributes jobs" "grep -qE '^avinash +[1-9]' <<<\"\$(ih me usage)\""
 echo; echo "passed $PASS, failed $FAIL"
 [ $FAIL -eq 0 ]

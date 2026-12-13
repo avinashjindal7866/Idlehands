@@ -278,6 +278,11 @@ async fn admins_invite_teammates_over_http_and_members_cannot() {
 
     let (st, _) = post(&s, &rahul, "/v1/invites", json!({ "user": "priya" })).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "members cannot invite");
+    let (st, log) = get(&s, &admin, "/v1/audit").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(log.as_array().unwrap().iter().any(|e| e["action"] == "invited" && e["target"] == "rahul"));
+    let (st, _) = get(&s, &rahul, "/v1/audit").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "members cannot read the audit log");
     let (st, _) = post(&s, &admin, "/v1/invites", json!({ "user": "bad name!" })).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (st, _) = get(&s, "nope", "/v1/team").await;

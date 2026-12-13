@@ -118,10 +118,24 @@ enum Cmd {
     },
     /// Teams announced on this network (to join without typing an address).
     Discover,
+    /// Run the daemon as a login service (macOS LaunchAgent, Linux systemd --user).
+    Service {
+        /// install, uninstall or status
+        action: String,
+    },
     /// Team machines and their load.
     Machines,
+    /// Team audit log (admins): joins, invites, secrets sent, jobs moved, cancels.
+    Audit {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Jobs and cost per person, login option and lending machine.
-    Usage,
+    Usage {
+        /// A month like 2026-12 (default: all time).
+        #[arg(long)]
+        month: Option<String>,
+    },
     /// This machine's load and whether it is lending right now.
     Status,
     /// Stop lending this machine (running borrowed jobs hand off).
@@ -186,6 +200,23 @@ fn client(cfg: &Config) -> Client {
     Client::new(&cfg.server, Some(&cfg.token))
 }
 
+/// "2026-12-13 15:04 UTC" from seconds since 1970.
+fn fmt_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (h, m) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // civil_from_days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02} UTC")
+}
+
 fn print_json(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -204,7 +235,7 @@ fn parse_level(s: &str) -> Result<AccessLevel> {
 pub const COMMANDS: &[&str] = &[
     "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "evict", "confirm", "apply", "machines", "usage",
     "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login", "results",
-    "install-claude", "doctor", "discover", "help", "--help", "-h", "--version", "-V",
+    "install-claude", "doctor", "discover", "audit", "service", "help", "--help", "-h", "--version", "-V",
 ];
 
 /// Run the command line with `args` (args[0] is the program name). Returns the exit code.
@@ -389,6 +420,12 @@ async fn real_main(cli: Cli) -> Result<()> {
             let (n, root) = apply_job(&client(&Config::load()?), &id, &std::env::current_dir()?).await?;
             println!("Applied {n} file(s) from {id} into {}. Review with `git diff`.", root.display());
         }
+        Cmd::Service { action } => match action.as_str() {
+            "install" => println!("{}", crate::service::install(&std::env::current_exe()?)?),
+            "uninstall" => println!("{}", crate::service::uninstall()?),
+            "status" => println!("{}", if crate::service::status()? { "running as a login service" } else { "not installed or not running" }),
+            other => bail!("unknown action {other:?}: use install, uninstall or status"),
+        },
         Cmd::Discover => {
             let found = tokio::task::spawn_blocking(|| idlehands_discovery::browse(Duration::from_secs(3))).await??;
             if found.is_empty() {
@@ -415,7 +452,37 @@ async fn real_main(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Cmd::Usage => print_json(&client(&Config::load()?).get::<Value>("/v1/usage").await?),
+        Cmd::Audit { limit } => {
+            let log: Vec<Value> = client(&Config::load()?).get(&format!("/v1/audit?limit={limit}")).await?;
+            for e in log.iter().rev() {
+                let secs = e["at_ms"].as_u64().unwrap_or(0) / 1000;
+                println!(
+                    "{}  {:<10} {:<20} {:<24} {}",
+                    fmt_utc(secs),
+                    e["actor"].as_str().unwrap_or(""),
+                    e["action"].as_str().unwrap_or(""),
+                    e["target"].as_str().unwrap_or(""),
+                    e["detail"].as_str().unwrap_or("")
+                );
+            }
+        }
+        Cmd::Usage { month } => {
+            let path = match &month { Some(m) => format!("/v1/usage?month={m}"), None => "/v1/usage".into() };
+            let u: Value = client(&Config::load()?).get(&path).await?;
+            println!("{:<16} {:>9} {:>10} {:>7} {:>10} {:>9}", "person", "borrowed", "hours", "lent", "hours", "AI cost");
+            for p in u["people"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<16} {:>9} {:>10.1} {:>7} {:>10.1} {:>9}",
+                    p["name"].as_str().unwrap_or("?"),
+                    p["borrowed_jobs"].as_i64().unwrap_or(0),
+                    p["borrowed_minutes"].as_f64().unwrap_or(0.0) / 60.0,
+                    p["lent_jobs"].as_i64().unwrap_or(0),
+                    p["lent_minutes"].as_f64().unwrap_or(0.0) / 60.0,
+                    format!("${:.2}", p["cost_usd"].as_f64().unwrap_or(0.0))
+                );
+            }
+            println!("\n{}", serde_json::to_string_pretty(&json!({ "by_login": u["by_login"], "lent_by_machine": u["lent_by_machine"] }))?);
+        }
         Cmd::Status => {
             let cfg = Config::load()?;
             let mut s = telemetry::Sampler::new();
@@ -606,6 +673,13 @@ async fn doctor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_utc_times() {
+        assert_eq!(fmt_utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(fmt_utc(1_797_163_440), "2026-12-13 12:04 UTC");
+        assert_eq!(fmt_utc(951_782_400), "2000-02-29 00:00 UTC");
+    }
 
     #[test]
     fn copy_tree_skips_git_and_counts_changes() {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Ctx } from "../App";
-import { api, Invite, Message } from "../api";
+import { api, Invite, Message, PersonUsage } from "../api";
 import { ago, Avatar, copyText, Icon, Modal, useToast } from "../ui";
 
 function InviteModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
@@ -53,6 +53,97 @@ function InviteModal({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) {
         </>
       )}
     </Modal>
+  );
+}
+
+function monthKey(offset: number): string {
+  const d = new Date();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() - offset);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+const hours = (m: number) => (m < 60 ? `${Math.round(m)} min` : `${(m / 60).toFixed(1)} h`);
+
+function Usage() {
+  const [period, setPeriod] = useState<"this" | "last" | "all">("this");
+  const [rows, setRows] = useState<PersonUsage[] | null>(null);
+  useEffect(() => {
+    setRows(null);
+    const month = period === "this" ? monthKey(0) : period === "last" ? monthKey(1) : null;
+    api.usage(month).then((u) => setRows(u.people)).catch(() => setRows([]));
+  }, [period]);
+  const max = Math.max(1, ...(rows ?? []).flatMap((r) => [r.borrowed_minutes, r.lent_minutes]));
+  return (
+    <section className="section">
+      <div className="section-head">
+        <h2>Give and take</h2>
+        <span className="faint">Time each person borrowed and lent</span>
+        <div className="seg" role="tablist" style={{ marginLeft: "auto" }}>
+          {(["this", "last", "all"] as const).map((p) => (
+            <button key={p} role="tab" aria-selected={period === p} className={period === p ? "on" : ""} onClick={() => setPeriod(p)}>
+              {p === "this" ? "This month" : p === "last" ? "Last month" : "All time"}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="card" style={{ overflowX: "auto" }}>
+        {!rows ? <div className="empty"><span className="spin" /></div> : rows.length === 0 ? <div className="empty">No jobs yet.</div> : (
+          <table className="usage">
+            <thead><tr><th>Person</th><th>Borrowed</th><th /><th>Lent</th><th /><th className="r">AI cost</th></tr></thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.name}>
+                  <td><div className="row" style={{ gap: 8 }}><Avatar name={r.name} />{r.name}</div></td>
+                  <td className="num">{r.borrowed_jobs} jobs · {hours(r.borrowed_minutes)}</td>
+                  <td style={{ width: "18%" }}><div className="meter"><i style={{ width: `${(100 * r.borrowed_minutes) / max}%`, background: "var(--accent)" }} /></div></td>
+                  <td className="num">{r.lent_jobs} jobs · {hours(r.lent_minutes)}</td>
+                  <td style={{ width: "18%" }}><div className="meter"><i style={{ width: `${(100 * r.lent_minutes) / max}%` }} /></div></td>
+                  <td className="num r">${r.cost_usd.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </section>
+  );
+}
+
+const actionText: Record<string, string> = {
+  machine_joined: "added a computer",
+  invited: "invited",
+  secrets_sent: "sent secrets for",
+  used_host_account: "used a teammate's AI account for",
+  moved_off: "moved a job off their machine:",
+  cancelled: "cancelled",
+  confirmed_once_only: "confirmed a once-only step for",
+  declined_once_only: "declined a once-only step for",
+  made_admin: "became an admin:",
+  removed_admin: "is no longer an admin:",
+};
+
+function Activity() {
+  const [log, setLog] = useState<Awaited<ReturnType<typeof api.audit>> | null>(null);
+  useEffect(() => {
+    api.audit().then(setLog).catch(() => setLog([]));
+  }, []);
+  return (
+    <section className="section">
+      <div className="section-head"><h2>Activity</h2><span className="faint">Admins only · kept on the team server</span></div>
+      <div className="card people">
+        {!log ? <div className="empty"><span className="spin" /></div> : log.length === 0 ? <div className="empty">Nothing yet.</div> : log.slice(0, 30).map((e) => (
+          <div key={e.id} className="person">
+            <Avatar name={e.actor} />
+            <div className="grow">
+              <div className="ellipsis"><b>{e.actor}</b> {actionText[e.action] ?? e.action} <span className="mono">{e.target}</span></div>
+              {e.detail && <div className="faint ellipsis" style={{ fontSize: 12 }}>{e.detail}</div>}
+            </div>
+            <span className="faint" style={{ fontSize: 12, whiteSpace: "nowrap" }}>{ago(e.at_ms)}</span>
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -155,6 +246,8 @@ export default function Team({ ctx }: { ctx: Ctx }) {
             </div>
           </section>
         </div>
+        <Usage />
+        {team?.admin && <Activity />}
       </div>
       {inviting && <InviteModal ctx={ctx} onClose={() => setInviting(false)} />}
     </>
