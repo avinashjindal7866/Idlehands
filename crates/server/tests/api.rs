@@ -340,3 +340,34 @@ async fn port_forwarding_only_for_the_requester_and_declared_ports() {
     assert_eq!(client.next().await.unwrap().unwrap(), Message::Binary(b"HTTP/1.0 200 OK\r\n\r\nhi".to_vec().into()));
     assert_eq!(ws(&s, &rahul, &format!("/v1/tunnel/{}/accept", open.conn)).await.err(), Some(404), "a connection is taken once");
 }
+
+#[tokio::test]
+async fn web_dashboard_with_a_read_only_expiring_token() {
+    let s = start().await;
+    let (me, _) = pair(&s, "avinash", "avinash-mac").await;
+    // The page itself, with strict headers.
+    let r = Client::new().get(format!("{}/dashboard", s.url)).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let csp = r.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(csp.contains("connect-src 'self'") && csp.contains("frame-ancestors 'none'"));
+    assert!(r.text().await.unwrap().contains("Read-only dashboard"));
+    // A token only a device can mint.
+    let (st, _) = post(&s, "nope", "/v1/web-tokens", json!({})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, v) = post(&s, &me, "/v1/web-tokens", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    let web = v["token"].as_str().unwrap().to_string();
+    // It reads…
+    for p in ["/v1/team", "/v1/machines", "/v1/jobs", "/v1/usage"] {
+        assert_eq!(get(&s, &web, p).await.0, StatusCode::OK, "{p}");
+    }
+    // …and can do nothing else.
+    assert_eq!(post(&s, &web, "/v1/jobs", cmd_job()).await.0, StatusCode::UNAUTHORIZED, "cannot send work");
+    assert_eq!(post(&s, &web, "/v1/invites", json!({ "user": "x" })).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&s, &web, "/v1/messages", json!({ "text": "hi" })).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post(&s, &web, "/v1/web-tokens", json!({})).await.0, StatusCode::UNAUTHORIZED, "cannot mint more");
+    assert_eq!(get(&s, &web, "/v1/inbox").await.0, StatusCode::UNAUTHORIZED, "no private messages");
+    // Expired tokens stop working.
+    let old = s.state.store.lock().unwrap().create_web_token("avinash", 1, now_ms() - 10_000).unwrap();
+    assert_eq!(get(&s, &old, "/v1/team").await.0, StatusCode::UNAUTHORIZED);
+}

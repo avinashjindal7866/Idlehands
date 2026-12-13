@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS team(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
   target TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS web_tokens(token_hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS evictions(
   job_id TEXT NOT NULL, device_id TEXT NOT NULL, by_user TEXT NOT NULL, at_ms INTEGER NOT NULL,
   delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job_id, device_id));
@@ -458,6 +459,22 @@ impl Store {
         )?;
         self.audit(now, &user, "machine_joined", &device_id, device_name);
         Ok(Paired { device_id, token, user })
+    }
+
+    /// A read-only browser token for the web dashboard (expires; never sends work).
+    pub fn create_web_token(&self, user: &str, ttl_ms: u64, now: u64) -> R<String> {
+        self.conn.execute("DELETE FROM web_tokens WHERE expires_ms < ?1", params![now as i64])?;
+        let token = format!("w_{}", rand_token(40));
+        self.conn.execute("INSERT INTO web_tokens(token_hash, user, expires_ms) VALUES (?1,?2,?3)", params![sha256_hex(&token), user, (now + ttl_ms) as i64])?;
+        Ok(token)
+    }
+
+    /// The user of a valid, unexpired web token.
+    pub fn auth_web(&self, token: &str, now: u64) -> R<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT user FROM web_tokens WHERE token_hash=?1 AND expires_ms >= ?2", params![sha256_hex(token), now as i64], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn auth(&self, token: &str) -> R<Option<Device>> {

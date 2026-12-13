@@ -646,6 +646,14 @@ impl Core {
         client(&cfg).get(&path).await
     }
 
+    /// A read-only web dashboard link for this team (12 hours).
+    pub async fn dashboard_link(&self) -> Result<String> {
+        let cfg = Config::load()?;
+        let v: Value = client(&cfg).post("/v1/web-tokens", &json!({})).await?;
+        let base = self.status().team_url.unwrap_or(cfg.server);
+        Ok(format!("{}/dashboard#t={}", base.trim_end_matches('/'), v["token"].as_str().unwrap_or("")))
+    }
+
     pub async fn audit(&self) -> Result<Value> {
         let cfg = Config::load()?;
         client(&cfg).get("/v1/audit?limit=100").await

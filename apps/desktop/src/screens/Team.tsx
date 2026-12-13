@@ -177,6 +177,7 @@ export default function Team({ ctx }: { ctx: Ctx }) {
       <div className="topbar drag">
         <h1 className="nodrag">{team?.name ?? "Team"}</h1>
         <div className="grow" />
+        <button className="btn nodrag" onClick={() => api.openDashboard().catch((e) => toast(String(e), true))}><Icon name="link" size={14} />Open web dashboard</button>
         {team?.admin && <button className="btn primary nodrag" onClick={() => setInviting(true)}><Icon name="plus" size={14} />Invite a teammate</button>}
       </div>
       <div className="content">

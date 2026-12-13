@@ -45,6 +45,23 @@ fn store(s: &Shared) -> std::sync::MutexGuard<'_, Store> {
     s.store.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// For read-only routes: a device token, or a web dashboard token (which can only read).
+fn auth_read(s: &Shared, h: &HeaderMap) -> Result<Device, ApiError> {
+    let token = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiErr::new(401, "missing bearer token"))?;
+    let st = store(s);
+    if let Some(d) = st.auth(token)? {
+        return Ok(d);
+    }
+    match st.auth_web(token, now_ms())? {
+        Some(user) => Ok(Device { id: "web".into(), user, name: "web dashboard".into() }),
+        None => Err(ApiErr::new(401, "unknown or expired token").into()),
+    }
+}
+
 fn auth(s: &Shared, h: &HeaderMap) -> Result<Device, ApiError> {
     let token = h
         .get("authorization")
@@ -57,6 +74,8 @@ fn auth(s: &Shared, h: &HeaderMap) -> Result<Device, ApiError> {
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true, "service": "idlehands" })) }))
+        .route("/dashboard", get(dashboard))
+        .route("/v1/web-tokens", post(web_token))
         .route("/v1/pair", post(pair))
         .route("/v1/me", get(me))
         .route("/v1/team", get(team))
@@ -103,8 +122,32 @@ async fn me(State(s): State<Shared>, h: HeaderMap) -> Res<Device> {
     Ok(Json(auth(&s, &h)?))
 }
 
+const DASHBOARD: &str = include_str!("dashboard.html");
+
+async fn dashboard() -> Response {
+    (
+        [
+            ("content-type", "text/html; charset=utf-8"),
+            ("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'"),
+            ("referrer-policy", "no-referrer"),
+            ("x-content-type-options", "nosniff"),
+            ("cache-control", "no-store"),
+        ],
+        DASHBOARD,
+    )
+        .into_response()
+}
+
+async fn web_token(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
+    let d = auth(&s, &h)?; // only a real device can mint one
+    const TTL: u64 = 12 * 3600 * 1000;
+    let now = now_ms();
+    let token = store(&s).create_web_token(&d.user, TTL, now)?;
+    Ok(Json(json!({ "token": token, "expires_ms": now + TTL })))
+}
+
 async fn team(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
-    let d = auth(&s, &h)?;
+    let d = auth_read(&s, &h)?;
     let st = store(&s);
     let t = st.team()?;
     Ok(Json(json!({ "id": t.id, "name": t.name, "me": d.user, "admin": st.is_admin(&d.user)?, "members": st.members(now_ms())? })))
@@ -178,7 +221,7 @@ async fn heartbeat(State(s): State<Shared>, h: HeaderMap, Json(b): Json<Heartbea
 }
 
 async fn machines(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
-    auth(&s, &h)?;
+    auth_read(&s, &h)?;
     Ok(Json(serde_json::to_value(store(&s).machines(now_ms())?).unwrap_or_default()))
 }
 
@@ -189,12 +232,12 @@ async fn submit(State(s): State<Shared>, h: HeaderMap, Json(spec): Json<JobSpec>
 }
 
 async fn my_jobs(State(s): State<Shared>, h: HeaderMap) -> Res<Value> {
-    let d = auth(&s, &h)?;
+    let d = auth_read(&s, &h)?;
     Ok(Json(serde_json::to_value(store(&s).jobs_for(&d.user, 50)?).unwrap_or_default()))
 }
 
 async fn job(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Res<Value> {
-    let d = auth(&s, &h)?;
+    let d = auth_read(&s, &h)?;
     let st = store(&s);
     if !st.can_view_job(&d, &id)? {
         return Err(ApiErr::new(404, "no such job").into());
@@ -209,7 +252,7 @@ struct AfterQ {
 }
 
 async fn events(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<AfterQ>) -> Res<Value> {
-    let d = auth(&s, &h)?;
+    let d = auth_read(&s, &h)?;
     let st = store(&s);
     if !st.can_view_job(&d, &id)? {
         return Err(ApiErr::new(404, "no such job").into());
@@ -418,7 +461,7 @@ struct AuditQ {
 }
 
 async fn audit(State(s): State<Shared>, h: HeaderMap, Query(q): Query<AuditQ>) -> Res<Value> {
-    let d = auth(&s, &h)?;
+    let d = auth_read(&s, &h)?;
     let st = store(&s);
     if !st.is_admin(&d.user)? {
         return Err(ApiErr::new(403, "only team admins can read the audit log").into());
@@ -432,7 +475,7 @@ struct MonthQ {
 }
 
 async fn usage(State(s): State<Shared>, h: HeaderMap, Query(q): Query<MonthQ>) -> Res<Value> {
-    auth(&s, &h)?;
+    auth_read(&s, &h)?;
     Ok(Json(serde_json::to_value(store(&s).usage(q.month.as_deref())?).unwrap_or_default()))
 }
 

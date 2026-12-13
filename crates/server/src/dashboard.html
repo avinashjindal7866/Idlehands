@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Idlehands dashboard</title>
+<style>
+:root {
+  --bg: #f4f5f9; --surface: #fff; --fg: #12151c; --muted: #5d6475; --line: #e3e6ee; --accent: #3552f2;
+  --ok: #128a5c; --ok-dot: #1fb978; --ok-soft: #e1f6ec; --warn: #a8670a; --warn-dot: #e59a1d; --warn-soft: #fcf1de;
+  --bad: #c43a2f; --bad-soft: #fce7e4; --off: #8c93a3; --off-soft: #eef0f4; --run-soft: #e9edff;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101217; --surface: #171a21; --fg: #e8ebf2; --muted: #9ba3b4; --line: #262a35; --accent: #7088ff;
+    --ok: #4fd69c; --ok-dot: #3ddc97; --ok-soft: #12301f; --warn: #f2b44a; --warn-dot: #f2b44a; --warn-soft: #33270f;
+    --bad: #ff8478; --bad-soft: #3a1815; --off: #6f7789; --off-soft: #20242d; --run-soft: #1d2449; color-scheme: dark; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 28px max(16px, env(safe-area-inset-left)) 48px; display: flex; flex-direction: column; gap: 24px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mark { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #4c6bff, #2235c9); display: grid; place-items: center; color: #fff; font-weight: 800; }
+h1 { margin: 0; font: 700 22px/1.2 ui-rounded, -apple-system, system-ui, sans-serif; }
+h2 { margin: 0 0 10px; font: 650 15px/1.3 ui-rounded, -apple-system, system-ui, sans-serif; }
+.muted { color: var(--muted); } .small { font-size: 12.5px; }
+.grow { flex: 1; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+.m { padding: 14px; display: flex; flex-direction: column; gap: 9px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.ok { background: var(--ok-soft); color: var(--ok); } .warn { background: var(--warn-soft); color: var(--warn); }
+.bad { background: var(--bad-soft); color: var(--bad); } .off { background: var(--off-soft); color: var(--muted); } .run { background: var(--run-soft); color: var(--accent); }
+.bar { height: 6px; border-radius: 999px; background: var(--off-soft); overflow: hidden; flex: 1; }
+.bar i { display: block; height: 100%; background: var(--ok-dot); }
+.bar.w i { background: var(--warn-dot); } .bar.b i { background: var(--bad); }
+.k { width: 52px; font-size: 12px; color: var(--muted); } .v { width: 38px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
+.tag { display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 6px; background: var(--off-soft); color: var(--muted); margin: 0 4px 4px 0; }
+.here { font-size: 12.5px; border-top: 1px dashed var(--line); padding-top: 8px; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 10px 14px; border-bottom: 1px solid var(--line); }
+td { padding: 9px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+tr:first-child td { border-top: 0; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+.title { max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wrap { overflow-x: auto; }
+.empty { padding: 24px; text-align: center; color: var(--muted); }
+.notice { padding: 18px; border-radius: 12px; background: var(--warn-soft); color: var(--warn); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="mark">I</span>
+    <div class="grow"><h1 id="team">Idlehands</h1><div class="muted small" id="who">Read-only dashboard</div></div>
+    <span class="muted small" id="updated"></span>
+  </header>
+  <div id="notice" class="notice" hidden></div>
+  <section><h2>Machines</h2><div class="grid" id="machines"></div></section>
+  <section><h2>Your jobs</h2><div class="card wrap"><table><thead><tr><th>Job</th><th>Status</th><th>Machine</th><th class="n">Took</th></tr></thead><tbody id="jobs"></tbody></table></div></section>
+  <section><h2>Give and take this month</h2><div class="card wrap"><table><thead><tr><th>Person</th><th class="n">Borrowed</th><th class="n">Lent</th><th class="n">AI cost</th></tr></thead><tbody id="usage"></tbody></table></div></section>
+</main>
+<script>
+(() => {
+  // The token travels after '#', so it is never sent in a URL or kept in server logs.
+  const token = new URLSearchParams(location.hash.slice(1)).get("t");
+  if (token) history.replaceState(null, "", location.pathname);
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const notice = (t) => { $("notice").hidden = !t; $("notice").textContent = t || ""; };
+  if (!token) { notice("Open this page from Idlehands (Team → Open web dashboard) or run `idlehands dashboard`: the link carries a read-only sign-in."); return; }
+  const get = async (p) => {
+    const r = await fetch(p, { headers: { authorization: "Bearer " + token } });
+    if (r.status === 401) throw new Error("expired");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  };
+  const dur = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s" : Math.floor(s / 3600) + "h " + String(Math.floor(s / 60) % 60).padStart(2, "0") + "m"; };
+  const hrs = (m) => m < 60 ? Math.round(m) + " min" : (m / 60).toFixed(1) + " h";
+  const bar = (v) => `<div class="bar ${v > 90 ? "b" : v > 70 ? "w" : ""}"><i style="width:${Math.max(2, Math.min(100, v))}%"></i></div>`;
+  const status = { queued: ["Waiting", "off"], running: ["Running", "run"], waiting_confirm: ["Needs OK", "warn"], done: ["Done", "ok"], failed: ["Failed", "bad"], cancelled: ["Cancelled", "off"] };
+  const month = () => { const d = new Date(); return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0"); };
+
+  async function refresh() {
+    try {
+      const [team, machines, jobs, usage] = await Promise.all([get("/v1/team"), get("/v1/machines"), get("/v1/jobs"), get("/v1/usage?month=" + month())]);
+      notice("");
+      $("team").textContent = team.name; document.title = team.name + " · Idlehands";
+      $("who").textContent = "Signed in as " + team.me + " · read-only";
+      $("machines").innerHTML = machines.map((m) => {
+        const t = m.telemetry || {};
+        const st = !m.online ? ["Offline", "off"] : t.paused ? ["Paused", "off"] : m.available ? ["Free to help", "ok"] : ["Owner is busy", "warn"];
+        const apps = ((m.manifest && m.manifest.apps) || []).filter((a) => ["android-emulator", "ios-simulator", "xcode", "docker"].includes(a));
+        const here = (m.running || []).map((r) => `<div class="here"><b>${esc(r.requester)}</b>: ${esc(r.title)}</div>`).join("");
+        return `<div class="card m"><div class="row"><b class="grow">${esc(m.name)}</b><span class="pill ${st[1]}">${st[0]}</span></div>
+          <div class="muted small">${esc(m.user)}${m.manifest ? " · " + ({ L1: "Container", L2: "Safe", L3: "Full access" }[m.manifest.level] || "") : ""}</div>
+          ${m.online ? `<div class="row"><span class="k">CPU</span>${bar(t.cpu_pct || 0)}<span class="v">${Math.round(t.cpu_pct || 0)}%</span></div>
+          <div class="row"><span class="k">Memory</span>${bar(t.mem_pct || 0)}<span class="v">${Math.round(t.mem_pct || 0)}%</span></div>` : ""}
+          <div>${apps.map((a) => `<span class="tag">${esc(a)}</span>`).join("")}</div>${here}</div>`;
+      }).join("") || `<div class="empty">No machines yet.</div>`;
+      $("jobs").innerHTML = jobs.slice(0, 20).map((j) => {
+        const k = j.spec.kind; const title = k.type === "command" ? k.command : k.prompt; const s = status[j.status] || [j.status, "off"];
+        const took = j.started_ms ? dur((j.finished_ms || Date.now()) - j.started_ms) : "";
+        return `<tr><td><div class="title ${k.type === "command" ? "mono" : ""}">${esc(title.split("\n")[0])}</div><div class="muted small mono">${esc(j.id)}</div></td>
+          <td><span class="pill ${s[1]}">${s[0]}</span></td><td>${esc(j.machine_name || j.waiting_reason || "")}</td><td class="n">${took}</td></tr>`;
+      }).join("") || `<tr><td colspan="4" class="empty">No jobs yet.</td></tr>`;
+      $("usage").innerHTML = (usage.people || []).map((p) => `<tr><td>${esc(p.name)}</td><td class="n">${p.borrowed_jobs} · ${hrs(p.borrowed_minutes)}</td>
+        <td class="n">${p.lent_jobs} · ${hrs(p.lent_minutes)}</td><td class="n">$${p.cost_usd.toFixed(2)}</td></tr>`).join("");
+      $("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+    } catch (e) {
+      notice(e.message === "expired" ? "This dashboard link has expired. Open a new one from Idlehands." : "Can't reach the team server right now; retrying…");
+    }
+  }
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>

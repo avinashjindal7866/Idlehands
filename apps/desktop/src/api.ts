@@ -192,6 +192,7 @@ export const api = {
   invite: (name: string) => call<Invite>("invite", { name }),
   takeJoinLink: () => call<{ url: string; code: string } | null>("take_join_link"),
   messages: () => call<Message[]>("messages"),
+  openDashboard: () => call<void>("open_dashboard"),
   audit: () => call<{ id: number; at_ms: number; actor: string; action: string; target: string; detail: string }[]>("audit"),
   usage: (month: string | null) => call<{ month: string | null; people: PersonUsage[] }>("usage", { month }),
   sendMessage: (to: string, text: string) => call<void>("send_message", { to, text }),

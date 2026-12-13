@@ -125,6 +125,12 @@ enum Cmd {
     },
     /// Team machines and their load.
     Machines,
+    /// Open the team's read-only web dashboard in a browser (link valid 12 hours).
+    Dashboard {
+        /// Only print the link.
+        #[arg(long)]
+        print: bool,
+    },
     /// Team audit log (admins): joins, invites, secrets sent, jobs moved, cancels.
     Audit {
         #[arg(long, default_value_t = 50)]
@@ -235,7 +241,7 @@ fn parse_level(s: &str) -> Result<AccessLevel> {
 pub const COMMANDS: &[&str] = &[
     "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "evict", "confirm", "apply", "machines", "usage",
     "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login", "results",
-    "install-claude", "doctor", "discover", "audit", "service", "help", "--help", "-h", "--version", "-V",
+    "install-claude", "doctor", "discover", "audit", "service", "dashboard", "help", "--help", "-h", "--version", "-V",
 ];
 
 /// Run the command line with `args` (args[0] is the program name). Returns the exit code.
@@ -450,6 +456,15 @@ async fn real_main(cli: Cli) -> Result<()> {
                     m["manifest"]["level"].as_str().unwrap_or("?"), clis.join(","),
                     m["running_jobs"].as_array().map(|a| a.len()).unwrap_or(0)
                 );
+            }
+        }
+        Cmd::Dashboard { print } => {
+            let cfg = Config::load()?;
+            let v: Value = client(&cfg).post("/v1/web-tokens", &json!({})).await?;
+            let url = format!("{}/dashboard#t={}", cfg.server.trim_end_matches('/'), v["token"].as_str().unwrap_or(""));
+            println!("{url}\n(read-only; works for 12 hours; anyone with the link can see the team, so share it carefully)");
+            if !print {
+                let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url).status();
             }
         }
         Cmd::Audit { limit } => {
