@@ -42,8 +42,30 @@ pub fn format_messages(msgs: &[InboxMessage]) -> String {
     format!("Messages from your team (Idlehands):\n{}", lines.join("\n"))
 }
 
+/// Where and how to redirect an overloaded laptop's heavy command.
+pub struct Offload<'a> {
+    /// This program (the `idlehands` CLI, or the app binary that doubles as it).
+    pub exe: &'a str,
+    /// The Bash tool's whole input (command, description, timeout…).
+    pub tool_input: &'a Value,
+    /// The command runs inside a git project, so its files can go along.
+    pub in_repo: bool,
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 /// Decide what the PreToolUse hook says. Pure, for testing.
-pub fn pre_decision(msgs: &[InboxMessage], tool: &str, command: Option<&str>, overloaded: Option<(f32, f32)>, auto_offload: bool, free_machine: bool) -> Option<Value> {
+pub fn pre_decision(
+    msgs: &[InboxMessage],
+    tool: &str,
+    command: Option<&str>,
+    overloaded: Option<(f32, f32)>,
+    auto_offload: bool,
+    free_machine: bool,
+    offload: Option<Offload>,
+) -> Option<Value> {
     let stops: Vec<&InboxMessage> = msgs.iter().filter(|m| m.kind == "stop").collect();
     if !stops.is_empty() {
         return Some(json!({ "hookSpecificOutput": {
@@ -54,15 +76,19 @@ pub fn pre_decision(msgs: &[InboxMessage], tool: &str, command: Option<&str>, ov
                  took it over and why, then wait for instructions.", format_messages(msgs))
         }}));
     }
-    if let (true, true, "Bash", Some(cmd), Some((cpu, mem))) = (auto_offload, free_machine, tool, command, overloaded) {
-        if guard::is_heavy(cmd) && !cmd.contains("idlehands run") {
+    if let (true, true, "Bash", Some(cmd), Some((cpu, mem)), Some(o)) = (auto_offload, free_machine, tool, command, overloaded, offload) {
+        if guard::is_heavy(cmd) && !cmd.contains(" run -- ") && o.in_repo {
+            // Rewrite the command to run on a free teammate machine. No permission
+            // decision: the owner's own permission rules still apply to it.
+            let mut input = o.tool_input.clone();
+            input["command"] = json!(format!("{} run -- {}", sh_quote(o.exe), sh_quote(cmd)));
+            input["timeout"] = json!(input["timeout"].as_u64().unwrap_or(0).max(600_000));
             return Some(json!({ "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": format!(
-                    "This laptop is overloaded (CPU {cpu:.0}%, memory {mem:.0}%). Run the command on a teammate's free \
-                     machine instead; its output streams back here:\n  idlehands run -- {cmd}\n(Or ask your human if they \
-                     prefer to run it locally.)")
+                "updatedInput": input,
+                "additionalContext": format!(
+                    "This laptop is overloaded (CPU {cpu:.0}%, memory {mem:.0}%), so Idlehands ran `{cmd}` on a teammate's free \
+                     machine; the output and exit code are from there.")
             }}));
         }
     }
@@ -111,7 +137,10 @@ pub async fn run(mode: &str) {
             } else {
                 false
             };
-            if let Some(out) = pre_decision(&msgs, tool, command, overloaded, cfg.auto_offload, free_machine) {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "idlehands".into());
+            let in_repo = input["cwd"].as_str().map(Path::new).is_some_and(crate::workspace::is_git_repo);
+            let offload = Some(Offload { exe: &exe, tool_input: &input["tool_input"], in_repo });
+            if let Some(out) = pre_decision(&msgs, tool, command, overloaded, cfg.auto_offload, free_machine, offload) {
                 // Only consume the inbox when we actually delivered it (a STOP).
                 if msgs.iter().any(|m| m.kind == "stop") {
                     if let Some(l) = latest {
@@ -193,27 +222,61 @@ mod tests {
         InboxMessage { id: 1, at_ms: 0, from: "rahul".into(), to: "avinash".into(), kind: kind.into(), text: "STOP login-1".into(), job_id: None }
     }
 
+    const EXE: &str = "/Applications/Idlehands.app/Contents/MacOS/idlehands-desktop";
+
+    fn off(input: &Value, in_repo: bool) -> Option<Offload<'_>> {
+        Some(Offload { exe: EXE, tool_input: input, in_repo })
+    }
+
     #[test]
     fn stop_message_denies_next_tool() {
-        let out = pre_decision(&[msg("stop")], "Read", None, None, true, false).unwrap();
+        let out = pre_decision(&[msg("stop")], "Read", None, None, true, false, None).unwrap();
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("taken over"));
     }
 
     #[test]
     fn normal_messages_do_not_block() {
-        assert!(pre_decision(&[msg("chat")], "Read", None, None, true, true).is_none());
+        assert!(pre_decision(&[msg("chat")], "Read", None, None, true, true, None).is_none());
     }
 
     #[test]
-    fn overloaded_heavy_command_suggests_offload() {
-        let out = pre_decision(&[], "Bash", Some("npm test"), Some((92.0, 70.0)), true, true).unwrap();
-        assert!(out["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("idlehands run -- npm test"));
-        assert!(pre_decision(&[], "Bash", Some("npm test"), None, true, true).is_none(), "not overloaded");
-        assert!(pre_decision(&[], "Bash", Some("ls"), Some((92.0, 70.0)), true, true).is_none(), "not heavy");
-        assert!(pre_decision(&[], "Bash", Some("npm test"), Some((92.0, 70.0)), false, true).is_none(), "auto-offload off");
-        assert!(pre_decision(&[], "Bash", Some("npm test"), Some((92.0, 70.0)), true, false).is_none(), "no free machine to send it to");
-        assert!(pre_decision(&[], "Bash", Some("idlehands run -- npm test"), Some((92.0, 70.0)), true, true).is_none());
+    fn overloaded_heavy_command_moves_to_a_free_machine() {
+        let input = json!({ "command": "cd app && npm test", "description": "Run tests", "timeout": 120000 });
+        let out = pre_decision(&[], "Bash", Some("cd app && npm test"), Some((92.0, 70.0)), true, true, off(&input, true)).unwrap();
+        let h = &out["hookSpecificOutput"];
+        assert_eq!(h["updatedInput"]["command"], format!("'{EXE}' run -- 'cd app && npm test'"), "the whole command goes, quoted");
+        assert_eq!(h["updatedInput"]["description"], "Run tests", "the rest of the input is kept");
+        assert_eq!(h["updatedInput"]["timeout"], 600000, "room for a remote build");
+        assert!(h.get("permissionDecision").is_none(), "the owner's own permission rules still apply");
+        assert!(h["additionalContext"].as_str().unwrap().contains("teammate's free machine"));
+        let quoted = json!({ "command": "npm test -- -t 'it works'" });
+        let out = pre_decision(&[], "Bash", Some("npm test -- -t 'it works'"), Some((95.0, 50.0)), true, true, off(&quoted, true)).unwrap();
+        assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], format!(r"'{EXE}' run -- 'npm test -- -t '\''it works'\'''"));
+    }
+
+    #[test]
+    fn otherwise_the_command_runs_here_untouched() {
+        let input = json!({ "command": "npm test" });
+        let call = |cmd: &str, over: Option<(f32, f32)>, auto: bool, free: bool, repo: bool| {
+            pre_decision(&[], "Bash", Some(cmd), over, auto, free, off(&input, repo))
+        };
+        let busy = Some((92.0, 70.0));
+        assert!(call("npm test", None, true, true, true).is_none(), "not overloaded");
+        assert!(call("ls", busy, true, true, true).is_none(), "not heavy");
+        assert!(call("npm test", busy, false, true, true).is_none(), "auto-offload off");
+        assert!(call("npm test", busy, true, false, true).is_none(), "no free machine");
+        assert!(call("npm test", busy, true, true, false).is_none(), "not in a git project: nothing to send");
+        assert!(call("idlehands run -- npm test", busy, true, true, true).is_none(), "already redirected");
+    }
+
+    #[test]
+    fn quoting_survives_a_real_shell() {
+        // The rewritten command, run by sh, must hand idlehands exactly the original command.
+        let original = r#"npm test -- -t 'it "works"' && echo $HOME"#;
+        let cmd = format!("printf '%s' {}", sh_quote(original));
+        let out = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), original);
     }
 
     #[test]

@@ -164,17 +164,21 @@ check "job continued on priya-mac" "wait_for 'ih me job $J | head -1 | grep -q \
 rm -f "$T/l1.tel"
 check "job finished" "wait_for 'status_is $J done' 40"
 
-echo "11. overload hook suggests offloading only when a machine is free"
+echo "11. on an overloaded laptop, Claude's heavy command moves to a free machine by itself"
 echo '{"cpu_pct":95,"mem_pct":40}' > "$T/me.tel"
 wait_for '[ "$(machine_state rahul-mac)" = sharing ]' 20
-OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
-check "suggests idlehands run" 'grep -q "idlehands run -- npm test" <<<"$OUT"'
+HOOK_IN="{\"tool_name\":\"Bash\",\"cwd\":\"$REPO\",\"tool_input\":{\"command\":\"make --version && echo offloaded-ok\",\"description\":\"x\"}}"
+OUT=$(echo "$HOOK_IN" | IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
+NEWCMD=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["hookSpecificOutput"]["updatedInput"]["command"])' <<<"$OUT" 2>/dev/null)
+check "the hook rewrites the command to run remotely (no permission override)" 'grep -q " run -- " <<<"$NEWCMD" && ! grep -q permissionDecision <<<"$OUT"'
+RUN_OUT=$(cd "$REPO" && IDLEHANDS_HOME="$T/me" sh -c "$NEWCMD" 2>&1)
+check "running the rewritten command does the work on a teammate's machine" 'grep -q offloaded-ok <<<"$RUN_OUT" && grep -qE "done on (rahul|priya)-mac" <<<"$RUN_OUT"'
 OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_JOB_ID=job-x IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
 check "owner hooks stay quiet inside a job (same overload)" '[ -z "$OUT" ]'
 ih l1 pause >/dev/null; ih l2 pause >/dev/null
 wait_for '[ "$(machine_state rahul-mac)" = paused ] && [ "$(machine_state priya-mac)" = paused ]' 10
 OUT=$(echo '{"tool_name":"Bash","tool_input":{"command":"npm test"}}' | IDLEHANDS_FAKE_TELEMETRY="$T/me.tel" ih me hook pre)
-check "no suggestion when nobody is free" '[ -z "$OUT" ]'
+check "with nobody free it runs here, untouched" '[ -z "$OUT" ]'
 ih l1 resume >/dev/null; ih l2 resume >/dev/null
 
 echo "12. requester offline: secret request times out cleanly"

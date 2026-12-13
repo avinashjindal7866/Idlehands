@@ -107,6 +107,15 @@ if [ "${AGENT:-0}" = "1" ] && command -v claude >/dev/null; then
   check "agent job finishes" "wait_for \"ih me job $JOB3 | grep -q '^$JOB3 done'\" 240"
   (cd "$REPO" && ih me apply "$JOB3" >/dev/null)
   check "result files applied back into the repo" "grep -q 'hi from idlehands' $REPO/hello.txt"
+
+  echo "Real Claude Code on an overloaded laptop: its heavy command moves to a free machine"
+  echo '{"cpu_pct":96,"mem_pct":50}' > "$T/me.tel"
+  HOOKS="{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"IDLEHANDS_HOME=$T/me IDLEHANDS_FAKE_TELEMETRY=$T/me.tel $BIN/idlehands hook pre\"}]}]}}"
+  BEFORE=$(ih me jobs | wc -l)
+  OUT=$(cd "$REPO" && IDLEHANDS_HOME="$T/me" claude -p "Use the Bash tool to run exactly: make --version   Then reply with only the first line of its output." \
+    --settings "$HOOKS" --setting-sources project --allowedTools "Bash" --output-format text < /dev/null 2>&1)
+  check "Claude got the command's output" 'grep -qi "make" <<<"$OUT"'
+  check "the command ran as a job on a teammate's machine" "[ \$(ih me jobs | wc -l) -gt $BEFORE ] && ih me jobs | head -1 | grep -qE 'done on (rahul|priya)-mac'"
 fi
 
 check "usage report attributes jobs" "ih me usage | grep -q '\"key\": \"avinash\"'"
