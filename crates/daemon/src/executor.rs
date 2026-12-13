@@ -221,7 +221,7 @@ mod tests {
         let d = BTreeMap::from([("ANTHROPIC_API_KEY".to_string(), "sk-x".to_string())]);
         let env = login_env(LoginMode::ByoApiKey, "a", Path::new("/w/j"), Path::new("/p"), &BTreeMap::new(), &d).unwrap();
         assert!(env.contains(&("ANTHROPIC_API_KEY".into(), "sk-x".into())));
-        assert!(env.contains(&("CLAUDE_CONFIG_DIR".into(), "/w/j/.claude-config".into())));
+        assert!(env.contains(&("CLAUDE_CONFIG_DIR".into(), Path::new("/w/j").join(".claude-config").display().to_string())));
         assert!(login_env(LoginMode::ByoApiKey, "a", Path::new("/w"), Path::new("/p"), &BTreeMap::new(), &BTreeMap::new()).is_err());
     }
 
@@ -241,7 +241,7 @@ mod tests {
         assert!(login_env(LoginMode::RequesterLogin, "avinash", Path::new("/w"), &profiles, &BTreeMap::new(), &BTreeMap::new()).is_err());
         std::fs::create_dir_all(profiles.join("avinash/claude")).unwrap();
         let env = login_env(LoginMode::RequesterLogin, "avinash", Path::new("/w"), &profiles, &BTreeMap::new(), &BTreeMap::new()).unwrap();
-        assert_eq!(env[0].1, profiles.join("avinash/claude").display().to_string());
+        assert_eq!(env[0].1, profiles.join("avinash").join("claude").display().to_string());
     }
 
     #[test]

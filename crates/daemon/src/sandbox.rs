@@ -291,6 +291,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn l3_runs_directly_with_owner_env() {
         let l = wrap(AccessLevel::L3, inner(), &opts());
@@ -300,6 +301,24 @@ mod tests {
         assert_eq!(l.env, vec![("A".to_string(), "1".to_string())], "job env kept");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_l3_keeps_the_program_and_l2_runs_as_the_hidden_account() {
+        let l = wrap(AccessLevel::L3, inner(), &opts());
+        assert_eq!(l.program, "npm", "priority is set at start, no wrapper");
+        assert!(l.inherit_env && l.run_as.is_none());
+        let mut o = opts();
+        o.l2_password = Some("pw".into());
+        let l = wrap(AccessLevel::L2, inner(), &o);
+        assert_eq!(l.program, "npm");
+        assert_eq!(l.run_as, Some(RunAs { user: "idlehands".into(), password: "pw".into() }));
+        assert!(!l.inherit_env, "a clean environment");
+        assert!(l.env.iter().any(|(k, _)| k == "SystemRoot"));
+        assert!(l.env.contains(&("A".into(), "1".into())), "job variables kept");
+        assert!(format!("{:?}", l.run_as).contains("<password>") && !format!("{:?}", l.run_as).contains("pw\""), "never printed");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn l2_switches_user_with_clean_env() {
         let l = wrap(AccessLevel::L2, inner(), &opts());
