@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Mock id: pretends the hidden L2 user exists.
+[ "$1" = "idlehands" ] && { echo "uid=499(idlehands)"; exit 0; }
+exec /usr/bin/id "$@"

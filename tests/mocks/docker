@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Mock docker: records the invocation, then runs the command on the host in the mounted folder.
+echo "docker $*" >> "${MOCK_LOG:-/dev/null}"
+[ "$1" = "run" ] || exit 0; shift
+mount=""; envs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rm|-i) shift;;
+    --network|--cap-drop|--security-opt|--cpu-shares|-w) shift 2;;
+    -v) mount="${2%%:*}"; shift 2;;
+    -e) envs+=("$2"); shift 2;;
+    *) break;;
+  esac
+done
+shift # image
+cd "$mount" && exec env "${envs[@]}" "$@"

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Mock sudo for L2: checks the flags, records them, then runs the rest as the current user.
+echo "sudo $*" >> "${MOCK_LOG:-/dev/null}"
+[ "$1" = "-n" ] && [ "$2" = "-u" ] && [ "$4" = "--" ] || { echo "mock sudo: unexpected args $*" >&2; exit 97; }
+shift 4; exec "$@"
