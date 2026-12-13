@@ -41,7 +41,7 @@ import json,sys; p=sys.argv[1]; c=json.load(open(p)); exec(sys.argv[2]); json.du
 PY
 }
 pair() { # home user device
-  local code; code=$("$BIN/idlehands-server" --data "$T/server" invite "$2" | sed -n 's/.*: \([A-Z0-9]*\)$/\1/p' | head -1)
+  local code; code=$("$BIN/idlehands-server" --data "$T/server" invite "$2" | sed -n 's/.*: \([A-Z0-9-]*\)$/\1/p' | head -1)
   ih "$1" pair "$URL" "$code" --name "$3" --level L3 >/dev/null
   set_cfg "$1" "c['sharing'].update(owner_reserve_pct=2, battery_floor_pct=None, preempt_after_secs=4, work_root='$T/$1/work',
     host_account={'enabled':True,'allowed_users':['avinash'],'daily_limit':100})"

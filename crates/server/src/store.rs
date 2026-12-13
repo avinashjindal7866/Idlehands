@@ -134,6 +134,21 @@ fn rand_token(n: usize) -> String {
     rand::thread_rng().sample_iter(&Alphanumeric).take(n).map(char::from).collect()
 }
 
+/// Pairing codes are read off one screen and typed on another, so they use no
+/// look-alike characters (no 0/O, 1/I/L, U/V) and are shown as XXXXX-XXXXX.
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTWXYZ23456789";
+
+fn pairing_code() -> String {
+    let mut rng = rand::thread_rng();
+    let c: String = (0..10).map(|_| CODE_ALPHABET[rng.gen_range(0..CODE_ALPHABET.len())] as char).collect();
+    format!("{}-{}", &c[..5], &c[5..])
+}
+
+/// What we hash: upper case, without the dash or spaces people may add.
+fn normalize_code(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()
+}
+
 fn day_of(now: u64) -> i64 {
     (now / 86_400_000) as i64
 }
@@ -239,10 +254,10 @@ impl Store {
             return Err(ApiErr::new(400, format!("\"{user}\" is reserved")));
         }
         self.ensure_user(user, now)?;
-        let code = rand_token(10).to_uppercase();
+        let code = pairing_code();
         self.conn.execute(
             "INSERT INTO invites(code_hash, user, expires_ms) VALUES (?1, ?2, ?3)",
-            params![sha256_hex(&code), user, (now + ttl_ms) as i64],
+            params![sha256_hex(&normalize_code(&code)), user, (now + ttl_ms) as i64],
         )?;
         Ok(code)
     }
@@ -252,7 +267,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT user, expires_ms, used FROM invites WHERE code_hash=?1",
-                params![sha256_hex(&code.trim().to_uppercase())],
+                params![sha256_hex(&normalize_code(code))],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
@@ -266,7 +281,7 @@ impl Store {
         if public_key.len() < 40 {
             return Err(ApiErr::new(400, "public_key missing"));
         }
-        self.conn.execute("UPDATE invites SET used=1 WHERE code_hash=?1", params![sha256_hex(&code.trim().to_uppercase())])?;
+        self.conn.execute("UPDATE invites SET used=1 WHERE code_hash=?1", params![sha256_hex(&normalize_code(code))])?;
         let device_id = format!("{}-{}", sanitize(device_name), rand_token(4).to_lowercase());
         let token = rand_token(48);
         self.conn.execute(
@@ -1167,6 +1182,20 @@ mod tests {
 
     fn finished(ok: bool) -> EventKind {
         EventKind::Finished { ok, result: "all good".into(), exit_code: Some(0), cost_usd: Some(0.5) }
+    }
+
+    #[test]
+    fn pairing_codes_have_no_look_alike_characters_and_forgive_formatting() {
+        for _ in 0..200 {
+            let c = pairing_code();
+            assert_eq!(c.len(), 11);
+            assert_eq!(&c[5..6], "-");
+            assert!(!c.chars().any(|ch| "0O1ILUV".contains(ch)), "{c}");
+        }
+        let s = Store::open_in_memory().unwrap();
+        let code = s.create_invite("avinash", 60_000, 0).unwrap();
+        let typed = format!(" {} ", code.replace('-', " ").to_lowercase());
+        assert!(s.pair(&typed, "mac", KEY, 1).is_ok(), "lower case, spaces instead of the dash");
     }
 
     #[test]

@@ -776,14 +776,11 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crypto_box",
- "hex",
  "idlehands-proto",
- "rand 0.8.8",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -819,7 +816,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

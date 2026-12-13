@@ -23,7 +23,7 @@ echo "coordinator on $URL (data in $T)"
 wait_for "curl -sf $URL/health >/dev/null" 20 || { echo "server did not start"; cat "$T/server.log"; exit 1; }
 
 pair() { # home user device
-  local code; code=$("$BIN/idlehands-server" --data "$T/server" invite "$2" | sed -n 's/.*: \([A-Z0-9]*\)$/\1/p' | head -1)
+  local code; code=$("$BIN/idlehands-server" --data "$T/server" invite "$2" | sed -n 's/.*: \([A-Z0-9-]*\)$/\1/p' | head -1)
   ih "$1" pair "$URL" "$code" --name "$3" --level L3 >/dev/null
   # Test laptops can be busy: keep a tiny owner reserve and ignore battery.
   python3 - "$T/$1/config.json" <<'PY'
