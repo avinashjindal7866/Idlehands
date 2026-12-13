@@ -132,7 +132,7 @@ pub fn job_has(level: AccessLevel, prog: &str) -> bool {
 pub fn l2_firewall_blocks(user: &str) -> bool {
     let probe = "exec 3<>/dev/tcp/1.1.1.1/443 2>/dev/null && echo open || echo blocked";
     let out = std::process::Command::new("sudo")
-        .args(["-n", "-u", user, "--", "/bin/bash", "-c", &format!("( {probe} ) & p=$!; sleep 4; kill $p 2>/dev/null && echo blocked; wait $p 2>/dev/null")])
+        .args(["-n", "-u", user, "--", "/bin/bash", "-c", &format!("( {probe} ) & p=$!; sleep 4; kill $p 2>/dev/null && echo blocked; wait $p 2>/dev/null; exit 0")])
         .output();
     out.map(|o| {
         let t = String::from_utf8_lossy(&o.stdout);
