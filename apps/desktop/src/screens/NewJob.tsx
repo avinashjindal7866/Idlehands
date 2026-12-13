@@ -27,6 +27,9 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
   const [login, setLogin] = useState<Login>((remember.get("ih.login") as Login) ?? "host_account");
   const [machine, setMachine] = useState(preset.machine ?? "");
   const [collect, setCollect] = useState("");
+  const [ports, setPorts] = useState("");
+  const portList = ports.split(/[\s,]+/).filter(Boolean).map(Number);
+  const portsOk = portList.every((p) => Number.isInteger(p) && p > 0 && p < 65536);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,7 +44,7 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
       const f = useFolder ? folder : null;
       const get = collect.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
       const id = mode === "command"
-        ? await api.sendCommand({ folder: f, command: command.trim(), machine: machine || null, collect: get })
+        ? await api.sendCommand({ folder: f, command: command.trim(), machine: machine || null, collect: get, ports: portList })
         : await api.sendAgent({ folder: f, prompt: prompt.trim(), cli, login, machine: machine || null, collect: get });
       remember.set("ih.mode", mode);
       remember.set("ih.cli", cli);
@@ -65,7 +68,7 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
         <>
           <span className="hint grow">{machine ? "Runs only on the machine you picked." : "Runs on the best free machine. If it goes offline, the job moves on its own."}</span>
           <button className="btn" onClick={onClose}>Cancel</button>
-          <button className="btn primary" disabled={busy || !text.trim()} onClick={send}>{busy ? <span className="spin" /> : <Icon name="send" size={14} />}Send</button>
+          <button className="btn primary" disabled={busy || !text.trim() || !portsOk} onClick={send}>{busy ? <span className="spin" /> : <Icon name="send" size={14} />}Send</button>
         </>
       }
     >
@@ -80,6 +83,9 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
           <input id="cmd" className="input mono" placeholder="npm test" value={command} onChange={(e) => setCommand(e.target.value)} autoFocus
             onKeyDown={(e) => e.key === "Enter" && command.trim() && !busy && send()} />
           <span className="hint">Output streams back here, with the same exit code as if you ran it yourself.</span>
+          <label htmlFor="ports" style={{ marginTop: 8 }}>Open ports here <span className="faint" style={{ fontWeight: 400 }}>(optional)</span></label>
+          <input id="ports" className="input mono" placeholder="3000" value={ports} onChange={(e) => setPorts(e.target.value)} />
+          <span className="hint">{portsOk && portList.length ? `While it runs, open http://localhost:${portList[0]} on this Mac to reach the server it starts.` : "For a dev server or preview: the command serves a port there, you open it on this Mac."}</span>
         </div>
       ) : (
         <div className="field">

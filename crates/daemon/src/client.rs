@@ -46,6 +46,10 @@ impl Client {
         Self { http, base: std::sync::Arc::new(std::sync::RwLock::new(base.trim_end_matches('/').to_string())), token: token.map(String::from) }
     }
 
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     pub fn base(&self) -> String {
         self.base.read().unwrap_or_else(|p| p.into_inner()).clone()
     }

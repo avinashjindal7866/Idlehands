@@ -282,3 +282,55 @@ async fn admins_invite_teammates_over_http_and_members_cannot() {
     let (st, _) = get(&s, "nope", "/v1/team").await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+async fn ws(s: &Srv, tok: &str, path: &str) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, u16> {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+    let mut req = format!("{}{path}", s.url.replace("http://", "ws://")).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {tok}").parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((w, _)) => Ok(w),
+        Err(Error::Http(r)) => Err(r.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[tokio::test]
+async fn port_forwarding_only_for_the_requester_and_declared_ports() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let s = start().await;
+    let (me, _) = pair(&s, "avinash", "avinash-mac").await;
+    let (rahul, _) = pair(&s, "rahul", "rahul-mac").await;
+    let (priya, _) = pair(&s, "priya", "priya-mac").await;
+    let mut spec = cmd_job();
+    spec["ports"] = json!([3000]);
+    let (_, v) = post(&s, &me, "/v1/jobs", spec).await;
+    let id = v["id"].as_str().unwrap().to_string();
+
+    let connect = format!("/v1/jobs/{id}/tunnel/connect?port=3000");
+    assert_eq!(ws(&s, &me, &connect).await.err(), Some(409), "not running anywhere yet");
+    let hb = json!({ "telemetry": { "cpu_pct": 5.0, "mem_pct": 20.0, "on_battery": false, "owner_idle_secs": 0, "paused": false },
+                     "manifest": manifest(), "available": true, "running": [] });
+    let (_, r) = post(&s, &rahul, "/v1/heartbeat", hb.clone()).await;
+    assert_eq!(r["assignments"].as_array().unwrap().len(), 1);
+
+    assert_eq!(ws(&s, &priya, &format!("/v1/jobs/{id}/tunnel/control")).await.err(), Some(403), "only the machine running it");
+    let mut control = ws(&s, &rahul, &format!("/v1/jobs/{id}/tunnel/control")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(ws(&s, &priya, &connect).await.err(), Some(403), "only the person who sent the job");
+    assert_eq!(ws(&s, &me, &format!("/v1/jobs/{id}/tunnel/connect?port=22")).await.err(), Some(403), "only declared ports");
+
+    let mut client = ws(&s, &me, &connect).await.unwrap();
+    let open: TunnelOpen = match control.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(open.port, 3000);
+    assert_eq!(ws(&s, &priya, &format!("/v1/tunnel/{}/accept", open.conn)).await.err(), Some(403), "another machine cannot take the connection");
+    let mut worker = ws(&s, &rahul, &format!("/v1/tunnel/{}/accept", open.conn)).await.unwrap();
+    client.send(Message::Binary(b"GET / HTTP/1.0\r\n\r\n".to_vec().into())).await.unwrap();
+    assert_eq!(worker.next().await.unwrap().unwrap(), Message::Binary(b"GET / HTTP/1.0\r\n\r\n".to_vec().into()));
+    worker.send(Message::Binary(b"HTTP/1.0 200 OK\r\n\r\nhi".to_vec().into())).await.unwrap();
+    assert_eq!(client.next().await.unwrap().unwrap(), Message::Binary(b"HTTP/1.0 200 OK\r\n\r\nhi".to_vec().into()));
+    assert_eq!(ws(&s, &rahul, &format!("/v1/tunnel/{}/accept", open.conn)).await.err(), Some(404), "a connection is taken once");
+}

@@ -170,6 +170,9 @@ pub struct SendCommand {
     /// Extra files to bring back (globs inside the project).
     #[serde(default)]
     pub collect: Vec<String>,
+    /// Ports the command serves, opened as localhost:<port> here while it runs.
+    #[serde(default)]
+    pub ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -498,7 +501,13 @@ impl Core {
         }
         let folder = req.folder.filter(|f| !f.is_empty());
         let cwd = folder.as_deref().map(PathBuf::from).unwrap_or_default();
-        submit::submit_command(
+        // Take the local ports first, so a busy port fails before anything is sent.
+        let mut listeners = vec![];
+        for p in &req.ports {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", *p)).await.with_context(|| format!("port {p} is already in use on this Mac"))?;
+            listeners.push((l, *p));
+        }
+        let id = submit::submit_command(
             &c,
             CommandJob {
                 command: &req.command,
@@ -510,9 +519,27 @@ impl Core {
                 apps: vec![],
                 collect: req.collect,
                 no_files: folder.is_none(),
+                ports: req.ports.clone(),
             },
         )
-        .await
+        .await?;
+        if !listeners.is_empty() {
+            let forwards: Vec<_> =
+                listeners.into_iter().map(|(l, p)| tokio::spawn(idlehands::tunnel::forward_local(c.clone(), id.clone(), l, p))).collect();
+            // Close the local ports when the job ends.
+            let (c, job) = (c.clone(), id.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let st = c.get::<Value>(&format!("/v1/jobs/{job}")).await.ok().and_then(|j| j["status"].as_str().map(str::to_string));
+                    if matches!(st.as_deref(), Some("done" | "failed" | "cancelled")) {
+                        break;
+                    }
+                }
+                forwards.iter().for_each(|f| f.abort());
+            });
+        }
+        Ok(id)
     }
 
     pub async fn send_agent(&self, req: SendAgent) -> Result<String> {
@@ -536,6 +563,7 @@ impl Core {
                 min_level: None,
                 max_minutes: 60,
                 collect: req.collect,
+                ports: vec![],
             },
         )
         .await
@@ -815,7 +843,7 @@ mod tests {
         mate.set_paused(false).unwrap();
 
         // A command job with no folder is accepted by the team.
-        let id = mate.send_command(SendCommand { folder: None, command: "echo hi".into(), machine: None, collect: vec![] }).await.unwrap();
+        let id = mate.send_command(SendCommand { folder: None, command: "echo hi".into(), machine: None, collect: vec![], ports: vec![] }).await.unwrap();
         let j = mate.job(&id, 0).await.unwrap();
         assert_eq!(j["job"]["status"], "queued");
         mate.cancel(&id).await.unwrap();

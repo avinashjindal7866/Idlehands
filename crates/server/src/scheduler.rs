@@ -237,6 +237,7 @@ mod tests {
                 secret_names: vec![],
                 max_minutes: 30,
                 collect: vec![],
+                ports: vec![],
             },
             created_ms: 0,
             previous_machine: None,

@@ -4,6 +4,7 @@
 pub mod api;
 pub mod scheduler;
 pub mod store;
+pub mod tunnel;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ pub fn open_state(data_dir: &Path, offline_ms: u64) -> anyhow::Result<api::Share
     std::fs::create_dir_all(data_dir.join("blobs"))?;
     let mut store = store::Store::open(&data_dir.join("idlehands.db")).map_err(|e| anyhow::anyhow!(e.msg))?;
     store.offline_ms = offline_ms;
-    Ok(Arc::new(api::AppState { store: Mutex::new(store), blob_dir: data_dir.join("blobs") }))
+    Ok(Arc::new(api::AppState { store: Mutex::new(store), blob_dir: data_dir.join("blobs"), tunnels: Default::default() }))
 }
 
 /// Periodically move jobs off machines that stopped sending heartbeats.

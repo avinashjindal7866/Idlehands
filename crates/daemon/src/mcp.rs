@@ -111,6 +111,7 @@ pub async fn call(cfg: &Config, client: &Client, name: &str, a: &Value) -> Resul
                     apps: vec![],
                     collect: arr(&a["get"]),
                     no_files: a["no_files"].as_bool().unwrap_or(false),
+                    ports: vec![],
                 },
             )
             .await?;
@@ -157,6 +158,7 @@ pub async fn call(cfg: &Config, client: &Client, name: &str, a: &Value) -> Resul
                     min_level: None,
                     max_minutes: 60,
                     collect: arr(&a["get"]),
+                    ports: vec![],
                 },
             )
             .await?;

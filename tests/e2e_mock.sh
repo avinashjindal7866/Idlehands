@@ -250,6 +250,16 @@ ih l1 evict "$J" >/dev/null
 check "it continues on another machine and finishes" "wait_for 'status_is $J done' 60 && ih me job $J | head -1 | grep -q 'on priya-mac'"
 check "the requester is told the owner needed the machine" "ih me inbox | grep -q 'owner of this machine'"
 
+echo "24. a port the job serves is reachable from the requester's laptop"
+LP=$((18000 + RANDOM % 1000)); RP=$((19000 + RANDOM % 1000))
+(cd "$REPO" && printf 'hello-through-the-tunnel' > page.txt)
+(cd "$REPO" && IDLEHANDS_HOME="$T/me" "$BIN/idlehands" run --port "$LP:$RP" --wait-secs 90 -- "python3 -m http.server $RP --bind 127.0.0.1" >"$T/fwd.out" 2>&1) & FWD=$!
+check "the job's web page opens on localhost:$LP (job serves $RP)" "wait_for 'curl -sf http://127.0.0.1:$LP/page.txt | grep -q hello-through-the-tunnel' 40"
+check "several connections in a row work" "for i in 1 2 3 4 5; do curl -sf http://127.0.0.1:$LP/page.txt >/dev/null || exit 1; done"
+FJ=$(sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' "$T/fwd.out" | head -1)
+ih me cancel "$FJ" >/dev/null 2>&1; kill $FWD 2>/dev/null; wait $FWD 2>/dev/null
+check "the port closes with the job" "wait_for '! curl -sf --max-time 2 http://127.0.0.1:$RP/page.txt >/dev/null' 15"
+
 echo "22. the team server moves to a new address; every machine follows it"
 kill $SERVER; wait $SERVER 2>/dev/null
 PORT2=$((PORT + 1)); [ $PORT2 -gt 65000 ] && PORT2=$((PORT - 1))

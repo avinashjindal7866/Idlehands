@@ -133,6 +133,17 @@ pub struct JobSpec {
     /// (build outputs such as `app/build/outputs/**/*.apk`). Relative globs.
     #[serde(default)]
     pub collect: Vec<String>,
+    /// Ports the job serves (a dev server…) that the requester reaches through
+    /// the team server, e.g. `localhost:3000` on their laptop.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+/// A port-forwarding request from the team server to the machine running a job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunnelOpen {
+    pub conn: String,
+    pub port: u16,
 }
 
 /// A `collect` pattern must stay inside the job's folder.

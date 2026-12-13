@@ -654,6 +654,15 @@ enum Exit {
     TimedOut,
 }
 
+/// Stops a background task when the job that owns it ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Process groups of running jobs (to measure their CPU apart from the owner's).
 pub type JobPids = Arc<Mutex<std::collections::HashSet<u32>>>;
 
@@ -1007,6 +1016,15 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
     ctx.emit(job, epoch, EventKind::Progress { text: format!("preparing workspace on {}{resumed}", ctx.cfg.device_id) });
     prepare_workspace(ctx, a, &dirs).await.context("workspace setup failed")?;
     let delivered = wait_for_secrets(ctx, a, stop).await?;
+    // Ports the requester reaches from their laptop, open while the job runs.
+    let _ports = if a.spec.ports.is_empty() {
+        None
+    } else if ctx.cfg.sharing.level == AccessLevel::L1 {
+        ctx.emit(job, epoch, EventKind::Progress { text: "port forwarding needs Safe or Full access on the lending machine; ports are not reachable".into() });
+        None
+    } else {
+        Some(AbortOnDrop(tokio::spawn(crate::tunnel::serve_job_ports(ctx.client.clone(), job.to_string(), a.spec.ports.clone()))))
+    };
 
     let ih = dirs.meta.join("ih");
     std::fs::create_dir_all(&ih)?;

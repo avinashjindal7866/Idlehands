@@ -4,12 +4,12 @@ use crate::store::{ApiErr, Device, Store};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State, ws::WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use idlehands_proto::{HeartbeatRequest, JobEvent, JobSpec, now_ms};
+use idlehands_proto::{HeartbeatRequest, JobEvent, JobSpec, JobStatus, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub struct AppState {
     pub store: Mutex<Store>,
     pub blob_dir: PathBuf,
+    pub tunnels: crate::tunnel::Tunnels,
 }
 
 pub type Shared = Arc<AppState>;
@@ -68,6 +69,9 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/jobs/{id}/release", post(release))
         .route("/v1/jobs/{id}/cancel", post(cancel))
         .route("/v1/jobs/{id}/evict", post(evict))
+        .route("/v1/jobs/{id}/tunnel/control", get(tunnel_control))
+        .route("/v1/jobs/{id}/tunnel/connect", get(tunnel_connect))
+        .route("/v1/tunnel/{conn}/accept", get(tunnel_accept))
         .route("/v1/jobs/{id}/confirm", post(confirm))
         .route("/v1/jobs/{id}/secret-request", post(secret_request))
         .route("/v1/jobs/{id}/secret-delivery", post(secret_delivery))
@@ -116,6 +120,48 @@ async fn invite(State(s): State<Shared>, h: HeaderMap, Json(b): Json<InviteBody>
     let now = now_ms();
     let code = store(&s).invite_by(&d.user, b.user.trim(), DAY, now)?;
     Ok(Json(json!({ "user": b.user.trim(), "code": code, "expires_ms": now + DAY })))
+}
+
+/// The job, if `d` is the machine running it right now.
+fn running_on(s: &Shared, d: &Device, id: &str) -> Result<crate::store::JobRow, ApiError> {
+    let j = store(s).job(id)?.ok_or_else(|| ApiErr::new(404, "no such job"))?;
+    if j.status != JobStatus::Running || j.machine.as_deref() != Some(d.id.as_str()) {
+        return Err(ApiErr::new(403, "only the machine running this job can do that").into());
+    }
+    Ok(j)
+}
+
+async fn tunnel_control(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
+    let d = auth(&s, &h)?;
+    running_on(&s, &d, &id)?;
+    Ok(ws.on_upgrade(move |sock| async move { s.tunnels.run_control(id, sock).await }))
+}
+
+#[derive(Deserialize)]
+struct PortQ {
+    port: u16,
+}
+
+async fn tunnel_connect(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<PortQ>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
+    let d = auth(&s, &h)?;
+    let j = store(&s).job(&id)?.ok_or_else(|| ApiErr::new(404, "no such job"))?;
+    if j.requester != d.user {
+        return Err(ApiErr::new(403, "only the person who sent the job can reach its ports").into());
+    }
+    if !j.spec.ports.contains(&q.port) {
+        return Err(ApiErr::new(403, format!("port {} is not forwarded for this job", q.port)).into());
+    }
+    if j.status != JobStatus::Running || !s.tunnels.has_control(&id) {
+        return Err(ApiErr::new(409, "the job is not running on a machine yet").into());
+    }
+    Ok(ws.on_upgrade(move |sock| async move { s.tunnels.connect(id, q.port, sock).await }))
+}
+
+async fn tunnel_accept(State(s): State<Shared>, h: HeaderMap, Path(conn): Path<String>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
+    let d = auth(&s, &h)?;
+    let job = s.tunnels.pending_job(&conn).ok_or_else(|| ApiErr::new(404, "no such connection"))?;
+    running_on(&s, &d, &job)?;
+    Ok(ws.on_upgrade(move |sock| async move { s.tunnels.accept(&conn, sock) }))
 }
 
 async fn evict(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Res<Value> {

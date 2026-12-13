@@ -42,6 +42,15 @@ pub struct CommandJob<'a> {
     pub collect: Vec<String>,
     /// Send no files: the job starts in an empty folder (code already on that machine).
     pub no_files: bool,
+    /// Ports the job serves, reachable from the requester's laptop.
+    pub ports: Vec<u16>,
+}
+
+fn check_ports(p: &[u16]) -> Result<()> {
+    if p.len() > 10 || p.contains(&0) {
+        bail!("forward at most 10 ports, each 1-65535");
+    }
+    Ok(())
 }
 
 fn check_collect(c: &[String]) -> Result<()> {
@@ -53,6 +62,7 @@ fn check_collect(c: &[String]) -> Result<()> {
 
 pub async fn submit_command(client: &Client, j: CommandJob<'_>) -> Result<String> {
     check_collect(&j.collect)?;
+    check_ports(&j.ports)?;
     let (command, workspace) = if j.no_files {
         (j.command.to_string(), WorkspaceSource::Empty)
     } else {
@@ -69,6 +79,7 @@ pub async fn submit_command(client: &Client, j: CommandJob<'_>) -> Result<String
         secret_names: j.secrets,
         max_minutes: 60,
         collect: j.collect.clone(),
+        ports: j.ports.clone(),
     };
     let v: Value = client.post("/v1/jobs", &spec).await?;
     Ok(v["id"].as_str().unwrap_or_default().to_string())
@@ -88,10 +99,12 @@ pub struct AgentJob<'a> {
     pub min_level: Option<AccessLevel>,
     pub max_minutes: u32,
     pub collect: Vec<String>,
+    pub ports: Vec<u16>,
 }
 
 pub async fn submit_agent(client: &Client, j: AgentJob<'_>) -> Result<String> {
     check_collect(&j.collect)?;
+    check_ports(&j.ports)?;
     if j.prompt.trim().is_empty() {
         bail!("prompt is empty");
     }
@@ -113,6 +126,7 @@ pub async fn submit_agent(client: &Client, j: AgentJob<'_>) -> Result<String> {
         secret_names: executor::required_secret_names(j.login, Some(j.cli), &j.secrets),
         max_minutes: j.max_minutes,
         collect: j.collect.clone(),
+        ports: j.ports.clone(),
     };
     let v: Value = client.post("/v1/jobs", &spec).await?;
     Ok(v["id"].as_str().unwrap_or_default().to_string())

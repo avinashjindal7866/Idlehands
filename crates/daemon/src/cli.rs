@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use crate::client::Client;
 use crate::config::{self, Config};
 use crate::submit::{self, AgentJob, CommandJob};
-use crate::{capacity, hook, mcp, sandbox, setup, telemetry, worker, workspace};
+use crate::{capacity, hook, mcp, sandbox, setup, telemetry, tunnel, worker, workspace};
 use idlehands_proto::{AccessLevel, InboxMessage, Priority};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -48,6 +48,9 @@ enum Cmd {
         /// Send no files (the code is already on that machine); pair with --machine.
         #[arg(long)]
         no_files: bool,
+        /// Reach a port the command serves from this laptop: 3000, or LOCAL:REMOTE like 8080:3000.
+        #[arg(long = "port")]
+        port: Vec<String>,
         /// The command (put it after --).
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -245,7 +248,14 @@ async fn real_main(cli: Cli) -> Result<()> {
             }
             worker::run(Config::load()?).await?
         }
-        Cmd::Run { wait_secs, machine, secrets, get, no_files, command } => {
+        Cmd::Run { wait_secs, machine, secrets, get, no_files, port, command } => {
+            let forwards = port.iter().map(|p| tunnel::parse_forward(p)).collect::<Result<Vec<_>>>()?;
+            // Take the local ports first, so a busy port fails before anything is sent.
+            let mut listeners = vec![];
+            for (local, remote) in &forwards {
+                let l = tokio::net::TcpListener::bind(("127.0.0.1", *local)).await.with_context(|| format!("port {local} is already in use on this laptop"))?;
+                listeners.push((l, *local, *remote));
+            }
             let cfg = Config::load()?;
             let c = client(&cfg);
             let cmd = command.join(" ");
@@ -260,9 +270,14 @@ async fn real_main(cli: Cli) -> Result<()> {
                 apps: vec![],
                 collect: get,
                 no_files,
+                ports: forwards.iter().map(|f| f.1).collect(),
             })
             .await?;
             eprintln!("idlehands: {id} submitted; waiting for a free machine…");
+            for (l, local, remote) in listeners {
+                eprintln!("idlehands: http://localhost:{local} → port {remote} of the job (works once it is running)");
+                tokio::spawn(tunnel::forward_local(c.clone(), id.clone(), l, remote));
+            }
             let done = submit::follow(&c, &id, Duration::from_secs(wait_secs), |e| {
                 let k = submit::event_kind(e);
                 if k["type"] == "output" {
@@ -308,6 +323,7 @@ async fn real_main(cli: Cli) -> Result<()> {
                 min_level: None,
                 max_minutes: 60,
                 collect: get,
+                ports: vec![],
             })
             .await?;
             println!("{id} submitted");
