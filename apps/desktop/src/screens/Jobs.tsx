@@ -50,7 +50,8 @@ function Detail({ id, ctx }: { id: string; ctx: Ctx }) {
   const k = job.spec.kind;
   const agent = k.type === "agent";
   const took = job.started_ms ? (job.finished_ms ?? Date.now()) - job.started_ms : null;
-  const canApply = job.status === "done" && job.resume_ref?.startsWith("blob:");
+  const hasFiles = !active(job.status) && !!job.resume_ref?.startsWith("blob:");
+  const canApply = hasFiles && job.status === "done" && job.spec.workspace?.type === "snapshot";
 
   const act = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -94,6 +95,17 @@ function Detail({ id, ctx }: { id: string; ctx: Ctx }) {
               toast(`Applied ${r.files} changed file${r.files === 1 ? "" : "s"} to ${r.folder.split("/").pop()}. Review them in git.`);
             })}>
               <Icon name="folder" size={13} />Apply changes to my folder
+            </button>
+          )}
+          {hasFiles && (
+            <button className="btn small" disabled={busy} onClick={() => act(async () => {
+              const folder = await api.pickFolder();
+              if (!folder) return;
+              const r = await api.saveResults(job.id, folder);
+              toast(`Saved ${r.files} file${r.files === 1 ? "" : "s"} to ${r.folder}`);
+              api.openPath(r.folder).catch(() => {});
+            })}>
+              <Icon name="folder" size={13} />Save result files
             </button>
           )}
           {job.result && (

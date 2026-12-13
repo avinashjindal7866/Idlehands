@@ -87,6 +87,11 @@ async fn apply(core: State<'_, Arc<Core>>, id: String, folder: String) -> Res<Va
 }
 
 #[tauri::command]
+async fn save_results(core: State<'_, Arc<Core>>, id: String, folder: String) -> Res<Value> {
+    core.save_results(&id, &folder).await.map_err(e)
+}
+
+#[tauri::command]
 async fn invite(core: State<'_, Arc<Core>>, name: String) -> Res<Value> {
     core.invite(&name).await.map_err(e)
 }
@@ -307,7 +312,7 @@ pub fn run(background: bool) {
         .plugin(tauri_plugin_dialog::init())
         .manage(core)
         .invoke_handler(tauri::generate_handler![
-            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, invite,
+            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, invite,
             messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
         ])
         .setup(move |app| {

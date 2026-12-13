@@ -219,13 +219,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         journal.lock().unwrap_or_else(|p| p.into_inner()).lease_end(&o.job_id)?;
     }
 
-    // No job is running yet, so any job folder left here is debris from a crash.
-    if let Ok(rd) = std::fs::read_dir(&ctx.work_root) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with("job-") {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
+    // No job is running yet: anything left from jobs before a crash or power
+    // loss (processes, containers, folders) is debris.
+    {
+        let (c, rt, root) = (cfg.clone(), runtime.clone(), ctx.work_root.clone());
+        let _ = tokio::task::spawn_blocking(move || cleanup_after_crash(&c, &rt, &root)).await;
     }
 
     let mut sampler = Sampler::new();
@@ -368,6 +366,180 @@ async fn answer_secret_request(ctx: &Ctx, sr: SecretRequest) {
 }
 
 /// Kill a process group (the child and anything it started).
+/// Pids whose environment holds exactly `marker` (e.g. `IDLEHANDS_JOB_ID=job-x`),
+/// from `ps -E -ww -o pid=,command=` output (macOS) or one pid per line.
+pub fn pids_with_marker(ps_output: &str, marker: &str) -> Vec<u32> {
+    ps_output
+        .lines()
+        .filter(|l| l.split_whitespace().skip(1).any(|w| w == marker))
+        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+/// Run `program args` as the job user: ourselves, or the hidden L2 user.
+fn as_job_user(cfg: &Config, program: &str, args: &[&str]) -> std::process::Command {
+    let mut c;
+    if cfg.sharing.level == AccessLevel::L2 {
+        c = std::process::Command::new("sudo");
+        c.args(["-n", "-u", &cfg.sharing.l2_user, "--", program]);
+    } else {
+        c = std::process::Command::new(program);
+    }
+    c.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c
+}
+
+/// Every process carrying `marker` in its environment, run as the job user.
+fn marked_pids(cfg: &Config, marker: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let out = if cfg!(target_os = "macos") {
+        let user = if cfg.sharing.level == AccessLevel::L2 { cfg.sharing.l2_user.clone() } else { std::env::var("USER").unwrap_or_default() };
+        as_job_user(cfg, "ps", &["-E", "-ww", "-o", "pid=,command=", "-U", &user]).output()
+    } else {
+        // Linux: read /proc/<pid>/environ (only our own user's are readable).
+        let script = format!(
+            "for f in /proc/[0-9]*/environ; do tr '\\0' '\\n' < \"$f\" 2>/dev/null | grep -qxF '{marker}' && p=${{f#/proc/}} && echo \"${{p%/environ}} {marker}\"; done"
+        );
+        as_job_user(cfg, "/bin/sh", &["-c", &script]).output()
+    };
+    let Ok(out) = out else { return vec![] };
+    pids_with_marker(&String::from_utf8_lossy(&out.stdout), marker).into_iter().filter(|p| *p != me).collect()
+}
+
+/// Stop every process carrying `marker`: TERM, then KILL whatever is left.
+pub fn kill_marked(cfg: &Config, marker: &str) -> usize {
+    let pids = marked_pids(cfg, marker);
+    if pids.is_empty() {
+        return 0;
+    }
+    let list: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+    let send = |sig: &str| {
+        let mut args = vec![sig];
+        args.extend(list.iter().map(String::as_str));
+        let _ = as_job_user(cfg, "kill", &args).stdout(std::process::Stdio::null()).status();
+    };
+    send("-TERM");
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if marked_pids(cfg, marker).is_empty() {
+            return pids.len();
+        }
+    }
+    send("-KILL");
+    tracing::info!("stopped {} leftover process(es) of {marker}", pids.len());
+    pids.len()
+}
+
+/// Every process (any user) whose session is one of `sids`.
+fn session_members(sids: &[u32]) -> Vec<u32> {
+    if sids.is_empty() {
+        return vec![];
+    }
+    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid="]).output() else { return vec![] };
+    let me = std::process::id();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .filter(|&p| p != me)
+        // SAFETY: getsid only reads the session id of a pid.
+        .filter(|&p| {
+            let sid = unsafe { libc::getsid(p as libc::pid_t) };
+            sid > 0 && sids.contains(&(sid as u32))
+        })
+        .collect()
+}
+
+fn signal_as_job_user(cfg: &Config, sig: &str, pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut args = vec![sig.to_string()];
+    args.extend(pids.iter().map(|p| p.to_string()));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = as_job_user(cfg, "kill", &refs).stdout(std::process::Stdio::null()).status();
+}
+
+/// Stop every process in the given sessions: TERM, then KILL what is left.
+pub fn kill_sessions(cfg: &Config, sids: &[u32]) -> usize {
+    let pids = session_members(sids);
+    if pids.is_empty() {
+        return 0;
+    }
+    signal_as_job_user(cfg, "-TERM", &pids);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if session_members(sids).is_empty() {
+            return pids.len();
+        }
+    }
+    signal_as_job_user(cfg, "-KILL", &session_members(sids));
+    pids.len()
+}
+
+fn read_sessions(dirs: &JobDirs) -> Vec<u32> {
+    std::fs::read_to_string(dirs.sessions_file()).unwrap_or_default().split_whitespace().filter_map(|l| l.parse().ok()).collect()
+}
+
+/// True only when the L2 user really is another, unprivileged account. Guards
+/// `kill -1` (every process of that user): run as ourselves or root it would
+/// take down the owner's session or the whole machine.
+fn l2_is_separate_user(cfg: &Config) -> bool {
+    let Ok(out) = as_job_user(cfg, "/usr/bin/id", &["-u"]).output() else { return false };
+    let Ok(uid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() else { return false };
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    uid != 0 && uid != me
+}
+
+fn kill_all_of_l2_user(cfg: &Config) {
+    if cfg.sharing.level == AccessLevel::L2 && l2_is_separate_user(cfg) {
+        let _ = as_job_user(cfg, "kill", &["-KILL", "-1"]).status();
+    }
+}
+
+/// After a job: stop everything it started and remove its container.
+pub fn cleanup_job(cfg: &Config, runtime: &Option<String>, job: &str, dirs: &JobDirs, others_running: bool) {
+    let mut n = kill_sessions(cfg, &read_sessions(dirs));
+    n += kill_marked(cfg, &format!("IDLEHANDS_JOB_ID={job}"));
+    if !others_running {
+        // The hidden user runs nothing but jobs: with none running, nothing of it may stay.
+        kill_all_of_l2_user(cfg);
+    }
+    if cfg.sharing.level == AccessLevel::L1 {
+        let rt = runtime.clone().unwrap_or_else(|| "docker".into());
+        let _ = std::process::Command::new(rt).args(["rm", "-f", &container_name(job)]).output();
+    }
+    if n > 0 {
+        tracing::info!("{job}: stopped {n} leftover process(es)");
+    }
+}
+
+/// At startup: nothing of this worker's jobs may survive a crash or power loss.
+pub fn cleanup_after_crash(cfg: &Config, runtime: &Option<String>, work_root: &Path) {
+    if let Ok(rd) = std::fs::read_dir(work_root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("job-") {
+                let dirs = JobDirs::new(work_root, &name);
+                kill_sessions(cfg, &read_sessions(&dirs));
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    kill_marked(cfg, &format!("IDLEHANDS_WORKER={}", cfg.device_id));
+    kill_all_of_l2_user(cfg);
+    if cfg.sharing.level == AccessLevel::L1 {
+        let rt = runtime.clone().unwrap_or_else(|| "docker".into());
+        let label = format!("label=idlehands.worker={}", cfg.device_id);
+        if let Ok(out) = std::process::Command::new(&rt).args(["ps", "-aq", "--filter", &label]).output() {
+            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect();
+            if !ids.is_empty() {
+                let _ = std::process::Command::new(&rt).arg("rm").arg("-f").args(&ids).output();
+            }
+        }
+    }
+}
+
 fn kill_group(pid: u32) {
     let kill = move |sig: &str| {
         let _ = std::process::Command::new("kill")
@@ -418,11 +590,26 @@ async fn run_process(
     for (k, v) in &l.env {
         cmd.env(k, v);
     }
+    // Its own session (and process group): everything the job starts stays in
+    // it even after re-parenting or new process groups, so it can all be stopped.
     #[cfg(unix)]
-    cmd.process_group(0);
+    // SAFETY: setsid is async-signal-safe and only affects the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("cannot start {}", l.program))?;
     let pid = child.id().unwrap_or(0);
+    if let Some(f) = &l.session_file {
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = std::io::Write::write_all(&mut fh, format!("{pid}\n").as_bytes());
+        }
+    }
     pids.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
     let _guard = PidGuard(pids.clone(), pid);
     let (tx, mut rx) = mpsc::channel::<(&'static str, String)>(1024);
@@ -500,6 +687,15 @@ impl JobDirs {
         let root = work_root.join(job);
         Self { ws: root.join("ws"), meta: root.join("meta"), root }
     }
+
+    /// Session ids of the job's processes (one per line).
+    pub fn sessions_file(&self) -> PathBuf {
+        self.meta.join("sessions")
+    }
+}
+
+pub fn container_name(job: &str) -> String {
+    format!("idlehands-{job}")
 }
 
 async fn prepare_workspace(ctx: &Ctx, a: &Assignment, dirs: &JobDirs) -> Result<()> {
@@ -510,7 +706,6 @@ async fn prepare_workspace(ctx: &Ctx, a: &Assignment, dirs: &JobDirs) -> Result<
     std::fs::create_dir_all(&dirs.ws)?;
     let dir = dirs.ws.as_path();
     match &a.spec.workspace {
-        WorkspaceSource::Empty => {}
         WorkspaceSource::Git { url, branch } => {
             let (url, branch, dir2, resume) = (url.clone(), branch.clone(), dir.to_path_buf(), a.resume_ref.clone());
             std::fs::remove_dir(dir).ok();
@@ -523,20 +718,22 @@ async fn prepare_workspace(ctx: &Ctx, a: &Assignment, dirs: &JobDirs) -> Result<
             })
             .await??;
         }
-        WorkspaceSource::Snapshot { blob, .. } => {
-            let id = a.resume_ref.as_deref().and_then(|r| r.strip_prefix("blob:")).unwrap_or(blob);
-            let bytes = ctx.client.get_blob(id).await?;
+        // Snapshot and empty jobs: start from the files (or the last checkpoint
+        // after a move), then track the folder so results contain what the job made.
+        WorkspaceSource::Snapshot { .. } | WorkspaceSource::Empty => {
+            let resume = a.resume_ref.as_deref().and_then(|r| r.strip_prefix("blob:"));
+            let start = match (&a.spec.workspace, resume) {
+                (_, Some(id)) => Some(id.to_string()),
+                (WorkspaceSource::Snapshot { blob, .. }, None) => Some(blob.clone()),
+                _ => None,
+            };
+            if let Some(id) = start {
+                let bytes = ctx.client.get_blob(&id).await?;
+                let d = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || workspace::extract(&bytes, &d)).await??;
+            }
             let d = dir.to_path_buf();
-            tokio::task::spawn_blocking(move || workspace::extract(&bytes, &d)).await??;
-            // Snapshots carry no .git; make one so checkpoints and diffs work.
-            let d = dir.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&d).args(args).output();
-                let _ = git(&["init", "-q"]);
-                let _ = git(&["add", "-A"]);
-                let _ = git(&["-c", "user.email=idlehands@localhost", "-c", "user.name=idlehands", "commit", "-qm", "snapshot"]);
-            })
-            .await?;
+            tokio::task::spawn_blocking(move || workspace::track(&d)).await??;
         }
     }
     #[cfg(unix)]
@@ -579,20 +776,40 @@ async fn take_checkpoint(ctx: &Ctx, a: &Assignment, dir: &Path, n: u64) -> Optio
     let job = a.job_id.clone();
     match &a.spec.workspace {
         WorkspaceSource::Git { .. } => tokio::task::spawn_blocking(move || workspace::checkpoint(&d, &job, n, true)).await.ok()?.ok()?,
-        WorkspaceSource::Snapshot { .. } => {
+        WorkspaceSource::Snapshot { .. } | WorkspaceSource::Empty => {
+            let collect = a.spec.collect.clone();
             let changed = tokio::task::spawn_blocking({
-                let d = d.clone();
-                let job = job.clone();
-                move || workspace::checkpoint(&d, &job, n, false)
+                let (d, job, collect) = (d.clone(), job.clone(), collect.clone());
+                move || {
+                    let tracked = workspace::checkpoint(&d, &job, n, false).ok().flatten().is_some();
+                    // Asked-for build outputs are usually ignored by git: they count too.
+                    tracked || !workspace::collect_matches(&d, &collect).is_empty()
+                }
             })
             .await
-            .ok()?
             .ok()?;
-            changed?;
-            let bytes = tokio::task::spawn_blocking(move || workspace::snapshot(&d)).await.ok()?.ok()?;
+            if !changed {
+                return None;
+            }
+            let (bytes, skipped) = tokio::task::spawn_blocking(move || workspace::snapshot_with(&d, &collect)).await.ok()?.ok()?;
+            if !skipped.is_empty() {
+                let mb = workspace::MAX_FILE_BYTES / (1024 * 1024);
+                ctx.emit(&a.job_id, a.epoch, EventKind::Progress { text: format!("left out of the results (over {mb} MB): {}", skipped.join(", ")) });
+            }
             ctx.client.put_blob(bytes).await.ok().map(|id| format!("blob:{id}"))
         }
-        WorkspaceSource::Empty => None,
+    }
+}
+
+/// Save a finished job's files (logs, outputs, changes) so the requester can get them.
+async fn final_results(ctx: &Ctx, a: &Assignment, dir: &Path, text: &mut String) {
+    if matches!(a.spec.workspace, WorkspaceSource::Git { .. }) {
+        return;
+    }
+    if let Some(r) = take_checkpoint(ctx, a, dir, 999_999).await {
+        let how = if matches!(a.spec.workspace, WorkspaceSource::Snapshot { .. }) { "apply them with `idlehands apply" } else { "save them with `idlehands results" };
+        text.push_str(&format!("\n\nResult files saved ({how} {}`).", a.job_id));
+        ctx.emit(&a.job_id, a.epoch, EventKind::Checkpoint { git_ref: Some(r), note: "final result".into() });
     }
 }
 
@@ -660,6 +877,12 @@ pub async fn run_job(ctx: Ctx, a: Assignment, mut stop: watch::Receiver<Option<S
         let j = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
         let _ = j.lease_end(&job);
     }
+    // Anything the job started in the background (an emulator, a dev server,
+    // a Gradle daemon) goes with it, even outside its process group.
+    let (cfg, rt, j) = (ctx.cfg.clone(), ctx.runtime.clone(), job.clone());
+    let dirs = JobDirs::new(&ctx.work_root, &job);
+    let others_running = !ctx.job_pids.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+    let _ = tokio::task::spawn_blocking(move || cleanup_job(&cfg, &rt, &j, &dirs, others_running)).await;
     // The workspace was checkpointed / reported; don't leave a teammate's code on this machine.
     let root = JobDirs::new(&ctx.work_root, &job).root;
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(root)).await;
@@ -682,6 +905,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
         ("IDLEHANDS_EVENTS_FILE".into(), events_file.display().to_string()),
         ("IDLEHANDS_JOB_STATE".into(), ih.join("untrusted").display().to_string()),
         ("IDLEHANDS_JOB_ID".into(), job.to_string()),
+        ("IDLEHANDS_WORKER".into(), ctx.cfg.device_id.clone()),
     ];
     if ctx.cfg.sharing.level != AccessLevel::L3 {
         if let Some(p) = ctx.proxy_port {
@@ -695,6 +919,8 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
         l1_runtime: ctx.runtime.clone(),
         l1_image: ctx.cfg.sharing.l1_image.clone(),
         network: true,
+        container_name: Some(container_name(job)),
+        worker_label: Some(ctx.cfg.device_id.clone()),
     };
 
     match &a.spec.kind {
@@ -712,7 +938,15 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 ctx.emit(job, epoch, EventKind::OnceOnlyIntent { action: command.clone() });
             }
             ctx.emit(job, epoch, EventKind::Progress { text: format!("running: {command}") });
-            let inner = Launch { program: "/bin/sh".into(), args: vec!["-c".into(), command.clone()], env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false };
+            let inner = Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), command.clone()],
+                env,
+                cwd: dir.clone(),
+                home: Some(dirs.meta.join("home")),
+                inherit_env: false,
+                session_file: Some(dirs.sessions_file()),
+            };
             let launch = sandbox::wrap(ctx.cfg.sharing.level, inner, &opts);
             let all = Arc::new(Mutex::new(String::new()));
             let batch = Arc::new(Mutex::new(String::new()));
@@ -757,7 +991,9 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                     if once && ok {
                         ctx.emit(job, epoch, EventKind::OnceOnlyDone { action: command.clone() });
                     }
-                    ctx.emit(job, epoch, EventKind::Finished { ok, result: tail(&all, 3000), exit_code: code, cost_usd: None });
+                    let mut text = tail(&all, 3000);
+                    final_results(ctx, a, &dir, &mut text).await;
+                    ctx.emit(job, epoch, EventKind::Finished { ok, result: text, exit_code: code, cost_usd: None });
                     Ok(None)
                 }
                 Exit::Stopped(r) => {
@@ -767,7 +1003,9 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                     Ok(Some(r))
                 }
                 Exit::TimedOut => {
-                    ctx.emit(job, epoch, EventKind::Finished { ok: false, result: format!("timed out after {} min\n{}", max.as_secs() / 60, tail(&all, 2000)), exit_code: None, cost_usd: None });
+                    let mut text = format!("timed out after {} min\n{}", max.as_secs() / 60, tail(&all, 2000));
+                    final_results(ctx, a, &dir, &mut text).await;
+                    ctx.emit(job, epoch, EventKind::Finished { ok: false, result: text, exit_code: None, cost_usd: None });
                     Ok(None)
                 }
             }
@@ -794,7 +1032,7 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
             }
             let settings = executor::guard_settings(&ctx.exe);
             let (program, args, mode) = executor::agent_command(cli, &full, &settings, &ctx.cfg.sharing.allowed_tools)?;
-            let inner = Launch { program, args, env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false };
+            let inner = Launch { program, args, env, cwd: dir.clone(), home: Some(dirs.meta.join("home")), inherit_env: false, session_file: Some(dirs.sessions_file()) };
             let launch = sandbox::wrap(ctx.cfg.sharing.level, inner, &opts);
 
             let mut result: Option<(String, Option<f64>, bool)> = None;
@@ -870,7 +1108,9 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                 }
                 Exit::Stopped(r) => Ok(Some(r)),
                 Exit::TimedOut => {
-                    ctx.emit(job, epoch, EventKind::Finished { ok: false, result: format!("timed out after {} min", max.as_secs() / 60), exit_code: None, cost_usd: None });
+                    let mut text = format!("timed out after {} min", max.as_secs() / 60);
+                    final_results(ctx, a, &dir, &mut text).await;
+                    ctx.emit(job, epoch, EventKind::Finished { ok: false, result: text, exit_code: None, cost_usd: None });
                     Ok(None)
                 }
                 Exit::Code(code) => {
@@ -885,11 +1125,9 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
                             Ok(None) => {}
                             Err(e) => text.push_str(&format!("\n\n(push failed: {e})")),
                         }
-                    } else if ok && matches!(a.spec.workspace, WorkspaceSource::Snapshot { .. }) {
-                        if let Some(r) = take_checkpoint(ctx, a, &dir, 999_999).await {
-                            text.push_str(&format!("\n\nChanged files saved as {r} (apply with `idlehands apply {job}`)"));
-                            ctx.emit(job, epoch, EventKind::Checkpoint { git_ref: Some(r), note: "final result".into() });
-                        }
+                    } else {
+                        // Failed runs too: their logs are what the requester needs.
+                        final_results(ctx, a, &dir, &mut text).await;
                     }
                     ctx.emit(job, epoch, EventKind::Finished { ok, result: text, exit_code: code, cost_usd: cost });
                     Ok(None)
@@ -901,6 +1139,110 @@ async fn run_job_inner(ctx: &Ctx, a: &Assignment, stop: &mut watch::Receiver<Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn never_kills_everything_when_the_l2_user_is_really_us() {
+        // A sudo that runs commands as ourselves (like the test mock) must not
+        // turn "stop every process of the hidden user" into "stop all of mine".
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("sudo");
+        std::fs::write(&fake, "#!/bin/sh\nshift 4; exec \"$@\"\n").unwrap();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut std::fs::metadata(&fake).unwrap().permissions(), 0o755);
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut cfg = test_cfg();
+        cfg.sharing.level = AccessLevel::L2;
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        // as_job_user resolves `sudo` through PATH; run the check in a child with our PATH.
+        let out = std::process::Command::new("sh").args(["-c", "sudo -n -u idlehands -- /usr/bin/id -u"]).env("PATH", &path).output().unwrap();
+        let uid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert_eq!(uid, unsafe { libc::getuid() }, "the fake sudo really runs as us");
+        // With PATH pointing at the fake sudo for this process:
+        let old = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: tests in this module do not read PATH concurrently except through this guard.
+        unsafe { std::env::set_var("PATH", &path) };
+        let separate = l2_is_separate_user(&cfg);
+        unsafe { std::env::set_var("PATH", old) };
+        assert!(!separate, "kill -1 is refused when the L2 user is ourselves");
+    }
+
+
+    fn test_cfg() -> Config {
+        Config {
+            server: "http://x".into(),
+            device_id: "d".into(),
+            user: "u".into(),
+            token: "t".into(),
+            secret_key: "s".into(),
+            public_key: "p".into(),
+            sharing: crate::config::Sharing { level: AccessLevel::L3, ..Default::default() },
+            auto_offload: true,
+            default_login: idlehands_proto::LoginMode::ByoApiKey,
+        }
+    }
+
+    #[test]
+    fn finds_marked_pids_by_exact_token() {
+        let ps = "  101 sleep 60 PATH=/bin IDLEHANDS_JOB_ID=job-abc HOME=/x\n  102 sleep 60 IDLEHANDS_JOB_ID=job-abcd\n  103 vim notes IDLEHANDS_JOB_ID=job-abc\n bad line\n";
+        assert_eq!(pids_with_marker(ps, "IDLEHANDS_JOB_ID=job-abc"), vec![101, 103]);
+        assert!(pids_with_marker("", "IDLEHANDS_JOB_ID=job-abc").is_empty());
+    }
+
+    #[test]
+    fn processes_a_job_left_behind_are_stopped_by_session() {
+        use std::os::unix::process::CommandExt;
+        let cfg = test_cfg();
+        // A job (own session) starts a background program in yet another
+        // process group, ignoring hangups, then exits: like an agent starting an emulator.
+        let mut job = std::process::Command::new("/bin/sh");
+        job.args(["-c", "(trap '' HUP; exec sleep 120) & sleep 0.3; exit 0"]);
+        unsafe {
+            job.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = job.spawn().unwrap();
+        let sid = child.id();
+        child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let left = session_members(&[sid]);
+        assert_eq!(left.len(), 1, "the background sleep outlived the job: {left:?}");
+        assert_eq!(kill_sessions(&cfg, &[sid]), 1);
+        assert!(session_members(&[sid]).is_empty(), "nothing of the job is left");
+        assert_eq!(kill_sessions(&cfg, &[]), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn processes_that_left_the_session_are_found_by_job_marker() {
+        let cfg = test_cfg();
+        let marker = format!("IDLEHANDS_JOB_ID=job-m{}", std::process::id());
+        let mut c = std::process::Command::new("setsid");
+        c.args(["sleep", "120"]).env("IDLEHANDS_JOB_ID", marker.trim_start_matches("IDLEHANDS_JOB_ID="));
+        let mut child = c.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(kill_marked(&cfg, &marker), 1);
+        let _ = child.wait();
+        assert!(marked_pids(&cfg, &marker).is_empty());
+    }
+
+    #[test]
+    fn job_processes_do_not_inherit_the_daemon_lock() {
+        // If a job outlived a crashed daemon and held its lock, the daemon could not restart.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("daemon.lock");
+        let lock = lock_file(&p).unwrap();
+        let mut std_child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_tx, mut rx) = watch::channel(None);
+        let l = Launch { session_file: None, ..launch("sleep 5 & sleep 0.2; exit 0") };
+        let pids: JobPids = Default::default();
+        rt.block_on(run_process(&l, &mut rx, Duration::from_secs(10), &pids, |_, _| {}, || {})).unwrap();
+        drop(lock);
+        assert!(lock_file(&p).is_ok(), "children spawned while the lock was held do not keep it");
+        let _ = std_child.kill();
+        let _ = std_child.wait();
+    }
 
     #[test]
     fn only_one_daemon_can_hold_the_lock() {
@@ -916,7 +1258,7 @@ mod tests {
     use super::*;
 
     fn launch(cmd: &str) -> Launch {
-        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true }
+        Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true, session_file: None }
     }
 
     #[tokio::test]

@@ -35,22 +35,85 @@ pub fn repo_root(dir: &Path) -> Option<std::path::PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).ok().map(Into::into)
 }
 
+/// Files bigger than this never ride along (a stray VM image or core dump).
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Dependency and tool folders a job's own workspace never sends back.
+const ALWAYS_SKIP: &[&str] = &["node_modules/", ".gradle/", ".venv/", "venv/", "__pycache__/", "Pods/", ".idea/", ".DS_Store", "target/debug/", "target/release/"];
+
 /// A gzip tarball of the working tree: tracked + untracked files, honouring
 /// .gitignore (so node_modules, build output and .env files stay home).
 pub fn snapshot(dir: &Path) -> Result<Vec<u8>> {
-    let list: Vec<u8> = if is_git_repo(dir) {
-        let out = Command::new("git").arg("-C").arg(dir).args(["ls-files", "-co", "--exclude-standard", "-z"]).output()?;
-        if !out.status.success() {
-            bail!("git ls-files failed");
+    Ok(snapshot_with(dir, &[])?.0)
+}
+
+/// Every regular file under `dir` (relative paths), skipping .git and symlinks.
+fn walk(dir: &Path) -> Vec<String> {
+    fn go(root: &Path, d: &Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_dir() {
+                if e.file_name() != ".git" {
+                    go(root, &p, out);
+                }
+            } else if ft.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().into_owned());
+                }
+            }
         }
-        out.stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty() && dir.join(String::from_utf8_lossy(p).as_ref()).is_file())
-            .flat_map(|p| p.iter().copied().chain(std::iter::once(0)))
-            .collect()
-    } else {
+    }
+    let mut out = vec![];
+    go(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Files under `dir` matching any of `patterns` (`*` stays inside a folder, `**` crosses folders).
+pub fn collect_matches(dir: &Path, patterns: &[String]) -> Vec<String> {
+    let pats: Vec<glob::Pattern> = patterns
+        .iter()
+        .filter(|p| idlehands_proto::valid_collect_pattern(p))
+        .filter_map(|p| glob::Pattern::new(p.trim()).ok())
+        .collect();
+    if pats.is_empty() {
+        return vec![];
+    }
+    let opts = glob::MatchOptions { case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: false };
+    walk(dir).into_iter().filter(|f| pats.iter().any(|p| p.matches_with(f, opts))).collect()
+}
+
+/// Like `snapshot`, plus files matching `extra` even if ignored. Returns the
+/// archive and the files left out for being too big.
+pub fn snapshot_with(dir: &Path, extra: &[String]) -> Result<(Vec<u8>, Vec<String>)> {
+    if !is_git_repo(dir) {
         bail!("{} is not a git repository; snapshots need git to know what to leave out", dir.display());
-    };
+    }
+    let out = Command::new("git").arg("-C").arg(dir).args(["ls-files", "-co", "--exclude-standard", "-z"]).output()?;
+    if !out.status.success() {
+        bail!("git ls-files failed");
+    }
+    let mut files: Vec<String> = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+    files.extend(collect_matches(dir, extra));
+    files.sort();
+    files.dedup();
+    let mut list: Vec<u8> = vec![];
+    let mut skipped = vec![];
+    for f in files {
+        let Ok(meta) = std::fs::symlink_metadata(dir.join(&f)) else { continue };
+        // Links ride along as links (extract checks they stay inside); folders are listed by their files.
+        if !meta.is_file() && !meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() && meta.len() > MAX_FILE_BYTES {
+            skipped.push(f);
+            continue;
+        }
+        list.extend_from_slice(f.as_bytes());
+        list.push(0);
+    }
     let mut child = Command::new("tar")
         .arg("-czf")
         .arg("-")
@@ -71,7 +134,23 @@ pub fn snapshot(dir: &Path) -> Result<Vec<u8>> {
     if !out.status.success() {
         bail!("tar failed: {}", String::from_utf8_lossy(&out.stderr));
     }
-    Ok(out.stdout)
+    Ok((out.stdout, skipped))
+}
+
+/// Turn a job folder into a git repo whose first commit is its current state,
+/// so later checkpoints and results contain exactly what the job added or changed.
+pub fn track(dir: &Path) -> Result<()> {
+    if !dir.join(".git").exists() {
+        git(dir, &["init", "-q"])?;
+    }
+    let exclude = dir.join(".git/info/exclude");
+    if let Some(p) = exclude.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&exclude, ALWAYS_SKIP.join("\n") + "\n")?;
+    git(dir, &["add", "-A"])?;
+    git(dir, &["-c", "user.email=idlehands@localhost", "-c", "user.name=idlehands", "commit", "-q", "--allow-empty", "-m", "start"])?;
+    Ok(())
 }
 
 fn tar_list(bytes: &[u8], verbose: bool) -> Result<String> {
@@ -243,6 +322,64 @@ mod tests {
         assert!(!out.path().join(".env").exists(), ".env never leaves the machine in a snapshot");
     }
 
+    #[test]
+    fn collect_brings_back_ignored_build_outputs_but_never_escapes() {
+        let r = repo();
+        let p = r.path();
+        std::fs::write(p.join(".gitignore"), "build/\nnode_modules/\n.env\n").unwrap();
+        std::fs::create_dir_all(p.join("app/build/outputs/apk/debug")).unwrap();
+        std::fs::write(p.join("app/build/outputs/apk/debug/app-debug.apk"), "APK").unwrap();
+        std::fs::write(p.join("app/build/outputs/apk/debug/output.json"), "{}").unwrap();
+        std::fs::write(p.join(".env"), "SECRET=1").unwrap();
+        let pats = vec!["app/build/outputs/**/*.apk".to_string(), "../outside".to_string(), "/etc/passwd".to_string()];
+        assert_eq!(collect_matches(p, &pats), vec!["app/build/outputs/apk/debug/app-debug.apk".to_string()]);
+        let (bytes, skipped) = snapshot_with(p, &pats).unwrap();
+        assert!(skipped.is_empty());
+        let out = tempfile::tempdir().unwrap();
+        extract(&bytes, out.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(out.path().join("app/build/outputs/apk/debug/app-debug.apk")).unwrap(), "APK");
+        assert!(!out.path().join("app/build/outputs/apk/debug/output.json").exists(), "only what was asked for");
+        assert!(!out.path().join(".env").exists());
+        assert_eq!(collect_matches(p, &["*.apk".to_string()]), Vec::<String>::new(), "* stays in one folder");
+    }
+
+    #[test]
+    fn huge_files_are_left_out_and_reported() {
+        let r = repo();
+        let f = std::fs::File::create(r.path().join("disk.img")).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap(); // sparse: no real disk use
+        let (bytes, skipped) = snapshot_with(r.path(), &[]).unwrap();
+        assert_eq!(skipped, vec!["disk.img".to_string()]);
+        assert!(bytes.len() < 1_000_000);
+    }
+
+    #[test]
+    fn tracked_job_folder_returns_only_what_the_job_made() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        std::fs::write(p.join("given.txt"), "from requester").unwrap();
+        track(p).unwrap();
+        track(p).unwrap(); // idempotent
+        std::fs::create_dir_all(p.join("node_modules/x")).unwrap();
+        std::fs::write(p.join("node_modules/x/i.js"), "dep").unwrap();
+        std::fs::write(p.join("gradle.log"), "BUILD FAILED").unwrap();
+        assert!(checkpoint(p, "job-t", 1, false).unwrap().is_some(), "new file counts as a change");
+        let out = tempfile::tempdir().unwrap();
+        extract(&snapshot(p).unwrap(), out.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(out.path().join("gradle.log")).unwrap(), "BUILD FAILED");
+        assert!(out.path().join("given.txt").exists());
+        assert!(!out.path().join("node_modules").exists(), "dependency folders stay behind");
+    }
+
+    #[test]
+    fn symlinks_inside_the_project_still_ride_along() {
+        let r = repo();
+        std::os::unix::fs::symlink("a.txt", r.path().join("link.txt")).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        extract(&snapshot(r.path()).unwrap(), out.path()).unwrap();
+        assert!(std::fs::symlink_metadata(out.path().join("link.txt")).unwrap().file_type().is_symlink());
+    }
+
     fn tar_of(dir: &Path, args: &[&str]) -> Vec<u8> {
         let out = Command::new("tar").arg("-czf").arg("-").args(args).current_dir(dir).output().unwrap();
         assert!(out.status.success());
@@ -255,9 +392,15 @@ mod tests {
         let inner = d.path().join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(d.path().join("evil.txt"), "x").unwrap();
-        // ../evil.txt from inside `inner`
-        let bad = tar_of(&inner, &["../evil.txt"]);
+        // ../evil.txt from inside `inner` (-P keeps the `..`; GNU tar would strip it otherwise)
+        let bad = tar_of(&inner, &["-P", "../evil.txt"]);
+        assert!(tar_list(&bad, false).unwrap().contains("../evil.txt"), "the fixture really is malicious");
         let out = tempfile::tempdir().unwrap();
+        assert!(extract(&bad, out.path()).is_err());
+        assert!(!d.path().join("out-escape").exists());
+        // an absolute path
+        let bad = tar_of(&inner, &["-P", d.path().join("evil.txt").to_str().unwrap()]);
+        assert!(tar_list(&bad, false).unwrap().trim_start().starts_with('/'), "the fixture keeps its leading /");
         assert!(extract(&bad, out.path()).is_err());
         // symlink to an absolute path
         std::os::unix::fs::symlink("/etc/passwd", inner.join("link")).unwrap();

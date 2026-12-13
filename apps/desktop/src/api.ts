@@ -64,7 +64,13 @@ export interface Machine {
 export interface Job {
   id: string;
   requester: string;
-  spec: { kind: { type: "command"; command: string } | { type: "agent"; cli: string; prompt: string }; login: Login; needs: { machine?: string | null } };
+  spec: {
+    kind: { type: "command"; command: string } | { type: "agent"; cli: string; prompt: string };
+    workspace?: { type: "empty" | "git" | "snapshot" };
+    login: Login;
+    needs: { machine?: string | null };
+    collect?: string[];
+  };
   status: JobStatus;
   machine: string | null;
   machine_name: string | null;
@@ -164,8 +170,9 @@ export const api = {
   discover: () => call<FoundTeam[]>("discover"),
   joinTeam: (url: string, code: string, level: Level) => call<void>("join_team", { url, code, level }),
   leaveTeam: () => call<void>("leave_team"),
-  sendCommand: (req: { folder: string | null; command: string; machine: string | null }) => call<string>("send_command", { req }),
-  sendAgent: (req: { folder: string | null; prompt: string; cli: string; login: Login; machine: string | null }) => call<string>("send_agent", { req }),
+  sendCommand: (req: { folder: string | null; command: string; machine: string | null; collect: string[] }) => call<string>("send_command", { req }),
+  sendAgent: (req: { folder: string | null; prompt: string; cli: string; login: Login; machine: string | null; collect: string[] }) => call<string>("send_agent", { req }),
+  saveResults: (id: string, folder: string) => call<{ files: number; folder: string }>("save_results", { id, folder }),
   cancel: (id: string) => call<void>("cancel", { id }),
   confirm: (id: string, proceed: boolean) => call<void>("confirm", { id, proceed }),
   apply: (id: string, folder: string) => call<{ files: number; folder: string }>("apply", { id, folder }),
@@ -224,7 +231,7 @@ const mockMachines: Machine[] = [
 ];
 
 const cmdJob = (id: string, command: string, status: JobStatus, machine: string | null, ago: number, took: number | null, extra: Partial<Job> = {}): Job => ({
-  id, requester: "avinash", spec: { kind: { type: "command", command }, login: "byo_api_key", needs: {} }, status,
+  id, requester: "avinash", spec: { kind: { type: "command", command }, workspace: { type: "snapshot" }, login: "byo_api_key", needs: {} }, status,
   machine: machine ? machine + "-id" : null, machine_name: machine, created_ms: now - ago, started_ms: machine ? now - ago + 3000 : null,
   finished_ms: took ? now - ago + took : null, result: null, exit_code: status === "done" ? 0 : status === "failed" ? 1 : null,
   cost_usd: null, waiting_reason: null, resume_ref: null, once_pending: null, ...extra,
@@ -328,6 +335,8 @@ async function mock(cmd: string, args?: Record<string, unknown>): Promise<unknow
       return null;
     case "apply":
       return { files: 3, folder: "/Users/avinash/projects/pml-frontend" };
+    case "save_results":
+      return { files: 4, folder: `/Users/avinash/Downloads/${String(args?.id)}` };
     default:
       return null;
   }

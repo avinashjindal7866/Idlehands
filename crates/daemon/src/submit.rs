@@ -38,19 +38,37 @@ pub struct CommandJob<'a> {
     pub priority: Priority,
     pub secrets: Vec<String>,
     pub apps: Vec<String>,
+    /// Extra files to bring back (see JobSpec::collect).
+    pub collect: Vec<String>,
+    /// Send no files: the job starts in an empty folder (code already on that machine).
+    pub no_files: bool,
+}
+
+fn check_collect(c: &[String]) -> Result<()> {
+    if let Some(bad) = c.iter().find(|p| !idlehands_proto::valid_collect_pattern(p)) {
+        bail!("--get {bad:?}: use a path inside the project, like app/build/outputs/**/*.apk");
+    }
+    Ok(())
 }
 
 pub async fn submit_command(client: &Client, j: CommandJob<'_>) -> Result<String> {
-    let snap = snapshot_cwd(client, j.cwd).await?;
-    let command = if snap.rel.is_empty() { j.command.to_string() } else { format!("cd {} && {}", shell_quote(&snap.rel), j.command) };
+    check_collect(&j.collect)?;
+    let (command, workspace) = if j.no_files {
+        (j.command.to_string(), WorkspaceSource::Empty)
+    } else {
+        let snap = snapshot_cwd(client, j.cwd).await?;
+        let command = if snap.rel.is_empty() { j.command.to_string() } else { format!("cd {} && {}", shell_quote(&snap.rel), j.command) };
+        (command, snap.source)
+    };
     let spec = JobSpec {
         kind: JobKind::Command { command },
-        workspace: snap.source,
+        workspace,
         needs: Needs { min_level: None, apps: j.apps, install_packages: false, machine: j.machine },
         login: j.login,
         priority: j.priority,
         secret_names: j.secrets,
         max_minutes: 60,
+        collect: j.collect.clone(),
     };
     let v: Value = client.post("/v1/jobs", &spec).await?;
     Ok(v["id"].as_str().unwrap_or_default().to_string())
@@ -69,9 +87,11 @@ pub struct AgentJob<'a> {
     pub apps: Vec<String>,
     pub min_level: Option<AccessLevel>,
     pub max_minutes: u32,
+    pub collect: Vec<String>,
 }
 
 pub async fn submit_agent(client: &Client, j: AgentJob<'_>) -> Result<String> {
+    check_collect(&j.collect)?;
     if j.prompt.trim().is_empty() {
         bail!("prompt is empty");
     }
@@ -92,6 +112,7 @@ pub async fn submit_agent(client: &Client, j: AgentJob<'_>) -> Result<String> {
         priority: j.priority,
         secret_names: executor::required_secret_names(j.login, Some(j.cli), &j.secrets),
         max_minutes: j.max_minutes,
+        collect: j.collect.clone(),
     };
     let v: Value = client.post("/v1/jobs", &spec).await?;
     Ok(v["id"].as_str().unwrap_or_default().to_string())

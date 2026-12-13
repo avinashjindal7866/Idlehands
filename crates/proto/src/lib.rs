@@ -129,6 +129,16 @@ pub struct JobSpec {
     /// Kill the job after this many minutes.
     #[serde(default = "default_max_minutes")]
     pub max_minutes: u32,
+    /// Extra files to bring back with the result even if .gitignore skips them
+    /// (build outputs such as `app/build/outputs/**/*.apk`). Relative globs.
+    #[serde(default)]
+    pub collect: Vec<String>,
+}
+
+/// A `collect` pattern must stay inside the job's folder.
+pub fn valid_collect_pattern(p: &str) -> bool {
+    let p = p.trim();
+    !p.is_empty() && p.len() <= 200 && !p.starts_with('/') && !p.starts_with('~') && !p.contains('\\') && !p.split('/').any(|c| c == "..")
 }
 
 fn default_max_minutes() -> u32 {
@@ -332,6 +342,11 @@ mod tests {
         .unwrap();
         assert_eq!(spec.priority, Priority::Normal);
         assert_eq!(spec.max_minutes, 30);
+        assert!(spec.collect.is_empty(), "older clients send no collect list");
+        assert!(valid_collect_pattern("app/build/outputs/**/*.apk"));
+        for bad in ["/etc/passwd", "../x", "a/../../b", "~/.ssh/id_rsa", ""] {
+            assert!(!valid_collect_pattern(bad), "{bad}");
+        }
         assert!(spec.secret_names.is_empty());
         assert_eq!(spec.needs, Needs::default());
     }

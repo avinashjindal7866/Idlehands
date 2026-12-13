@@ -2064,6 +2064,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crypto_box",
+ "glob",
  "idlehands-proto",
  "libc",
  "reqwest 0.12.28",

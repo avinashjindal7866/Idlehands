@@ -8,7 +8,7 @@ use idlehands::client::Client;
 use idlehands::config::{self, Config};
 use idlehands::submit::{self, AgentJob, CommandJob};
 use idlehands::{capacity, sandbox, setup, telemetry::Sampler, worker};
-use idlehands_proto::{AccessLevel, JobKind, JobSpec, LoginMode, Needs, Priority, WorkspaceSource};
+use idlehands_proto::{AccessLevel, LoginMode, Priority};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,9 @@ pub struct SendCommand {
     pub folder: Option<String>,
     pub command: String,
     pub machine: Option<String>,
+    /// Extra files to bring back (globs inside the project).
+    #[serde(default)]
+    pub collect: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +179,8 @@ pub struct SendAgent {
     pub cli: Option<String>,
     pub login: Option<LoginMode>,
     pub machine: Option<String>,
+    #[serde(default)]
+    pub collect: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -485,30 +490,23 @@ impl Core {
         if req.command.trim().is_empty() {
             bail!("Type a command to run");
         }
-        let machine = req.machine.filter(|m| !m.is_empty());
-        match req.folder.filter(|f| !f.is_empty()) {
-            Some(folder) => {
-                let cwd = PathBuf::from(folder);
-                submit::submit_command(
-                    &c,
-                    CommandJob { command: &req.command, cwd: &cwd, login: cfg.default_login, machine, priority: Priority::Normal, secrets: vec![], apps: vec![] },
-                )
-                .await
-            }
-            None => {
-                let spec = JobSpec {
-                    kind: JobKind::Command { command: req.command.clone() },
-                    workspace: WorkspaceSource::Empty,
-                    needs: Needs { min_level: None, apps: vec![], install_packages: false, machine },
-                    login: cfg.default_login,
-                    priority: Priority::Normal,
-                    secret_names: vec![],
-                    max_minutes: 60,
-                };
-                let v: Value = c.post("/v1/jobs", &spec).await?;
-                v["id"].as_str().map(str::to_string).context("the team server did not return a job id")
-            }
-        }
+        let folder = req.folder.filter(|f| !f.is_empty());
+        let cwd = folder.as_deref().map(PathBuf::from).unwrap_or_default();
+        submit::submit_command(
+            &c,
+            CommandJob {
+                command: &req.command,
+                cwd: &cwd,
+                login: cfg.default_login,
+                machine: req.machine.filter(|m| !m.is_empty()),
+                priority: Priority::Normal,
+                secrets: vec![],
+                apps: vec![],
+                collect: req.collect,
+                no_files: folder.is_none(),
+            },
+        )
+        .await
     }
 
     pub async fn send_agent(&self, req: SendAgent) -> Result<String> {
@@ -531,6 +529,7 @@ impl Core {
                 apps: vec![],
                 min_level: None,
                 max_minutes: 60,
+                collect: req.collect,
             },
         )
         .await
@@ -552,6 +551,14 @@ impl Core {
         let cfg = Config::load()?;
         let (n, root) = idlehands::cli::apply_job(&client(&cfg), id, Path::new(folder)).await?;
         Ok(json!({ "files": n, "folder": root.display().to_string() }))
+    }
+
+    /// Save a job's result files into `<folder>/<job id>`.
+    pub async fn save_results(&self, id: &str, folder: &str) -> Result<Value> {
+        let cfg = Config::load()?;
+        let dest = Path::new(folder).join(id);
+        let n = idlehands::cli::save_results(&client(&cfg), id, &dest).await?;
+        Ok(json!({ "files": n, "folder": dest.display().to_string() }))
     }
 
     pub async fn invite(&self, name: &str) -> Result<Value> {
@@ -790,7 +797,7 @@ mod tests {
         mate.set_paused(false).unwrap();
 
         // A command job with no folder is accepted by the team.
-        let id = mate.send_command(SendCommand { folder: None, command: "echo hi".into(), machine: None }).await.unwrap();
+        let id = mate.send_command(SendCommand { folder: None, command: "echo hi".into(), machine: None, collect: vec![] }).await.unwrap();
         let j = mate.job(&id, 0).await.unwrap();
         assert_eq!(j["job"]["status"], "queued");
         mate.cancel(&id).await.unwrap();

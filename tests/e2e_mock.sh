@@ -210,6 +210,28 @@ mkdir -p "$T/bad"; set_cfg me "pass"; python3 -c "import json;c=json.load(open('
 OUT=$(ih bad machines 2>&1)
 check "clear 401 error" 'grep -q "unknown device token" <<<"$OUT"'
 
+echo "19. a failed job with no files still brings back its logs"
+J=$(cd "$REPO" && IDLEHANDS_HOME="$T/me" "$BIN/idlehands" run --no-files --wait-secs 1 -- 'echo "PKIX path building failed" > gradle.log; mkdir -p out; echo report > out/r.txt; exit 1' 2>&1 | job_of)
+check "job failed as asked" "wait_for 'status_is $J failed' 30"
+ih me results "$J" --to "$T/res19" >/dev/null 2>&1
+check "its log came back" "grep -q 'PKIX path building failed' '$T/res19/gradle.log'"
+check "files in folders came back too" "grep -q report '$T/res19/out/r.txt'"
+check "an empty-folder-only target is refused" "! ih me results $J --to $T/res19 >/dev/null 2>&1"
+
+echo "20. --get brings back build outputs that .gitignore skips"
+J=$(submit_run --get 'build/out/*.apk' -- 'printf "build/\n" > .gitignore; mkdir -p build/out; echo APKDATA > build/out/app.apk; echo junk > build/out/x.tmp')
+check "job done" "wait_for 'status_is $J done' 30"
+ih me results "$J" --to "$T/res20" >/dev/null 2>&1
+check "the asked-for .apk came back" "grep -q APKDATA '$T/res20/build/out/app.apk'"
+check "nothing else from build/" "[ ! -e '$T/res20/build/out/x.tmp' ]"
+check "a path outside the project is refused" "! (cd $REPO && ih me run --get '../secret' -- true) >/dev/null 2>&1"
+
+echo "21. what a job leaves running in the background is stopped when it ends"
+TAG="ih-leftover-$$"
+OUT=$(cd "$REPO" && ih me run -- "perl -e 'setpgrp(0,0); \$0=\"$TAG\"; sleep 300' >/dev/null 2>&1 & sleep 1; pgrep -f $TAG >/dev/null && echo alive-during-job" 2>/dev/null)
+check "the background process really ran during the job" 'grep -q alive-during-job <<<"$OUT"'
+check "its background process (own process group) is gone" "wait_for '! pgrep -f $TAG >/dev/null' 10"
+
 echo "18. lenders clean up job folders"
 sleep 2
 check "no leftover job folders on lenders" "[ -z \"\$(ls '$T/l1/work' '$T/l2/work' 2>/dev/null | grep job-)\" ]"

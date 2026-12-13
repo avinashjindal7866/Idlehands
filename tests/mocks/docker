@@ -5,8 +5,8 @@ echo "docker $*" >> "${MOCK_LOG:-/dev/null}"
 mount=""; envs=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --rm|-i) shift;;
-    --network|--cap-drop|--security-opt|--cpu-shares|-w) shift 2;;
+    --rm|-i|--init) shift;;
+    --network|--cap-drop|--security-opt|--cpu-shares|-w|--name|--label) shift 2;;
     -v) mount="${2%%:*}"; shift 2;;
     -e) envs+=("$2"); shift 2;;
     *) break;;

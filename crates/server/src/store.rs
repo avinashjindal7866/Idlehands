@@ -1251,6 +1251,7 @@ mod tests {
             priority: Priority::Normal,
             secret_names: vec![],
             max_minutes: 5,
+            collect: vec![],
         }
     }
 

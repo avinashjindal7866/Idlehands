@@ -16,6 +16,9 @@ pub struct Launch {
     pub home: Option<PathBuf>,
     /// L3 keeps the owner's environment; L1/L2 start from a clean one.
     pub inherit_env: bool,
+    /// Where the runner records the job's session id, so everything the job
+    /// started can be found and stopped later (even after a crash).
+    pub session_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +27,10 @@ pub struct SandboxOpts {
     pub l1_runtime: Option<String>,
     pub l1_image: String,
     pub network: bool,
+    /// Container name for L1 (removed when the job ends) and the label that
+    /// marks this worker's containers (removed after a crash).
+    pub container_name: Option<String>,
+    pub worker_label: Option<String>,
 }
 
 const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -52,7 +59,7 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
             args.push(inner.cwd.display().to_string());
             args.push(inner.program.clone());
             args.extend(inner.args.iter().cloned());
-            Launch { program: "sudo".into(), args, env: vec![], cwd: inner.cwd, home: Some(home), inherit_env: false }
+            Launch { program: "sudo".into(), args, env: vec![], cwd: inner.cwd, home: Some(home), inherit_env: false, session_file: inner.session_file }
         }
         AccessLevel::L1 => {
             let rt = o.l1_runtime.clone().unwrap_or_else(|| "docker".into());
@@ -68,11 +75,20 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
                 "no-new-privileges".into(),
                 "--cpu-shares".into(),
                 "256".into(),
+                "--init".into(),
                 "-v".into(),
                 format!("{}:/work", inner.cwd.display()),
                 "-w".into(),
                 "/work".into(),
             ];
+            if let Some(n) = &o.container_name {
+                args.push("--name".into());
+                args.push(n.clone());
+            }
+            if let Some(l) = &o.worker_label {
+                args.push("--label".into());
+                args.push(format!("idlehands.worker={l}"));
+            }
             for (k, v) in &inner.env {
                 args.push("-e".into());
                 args.push(format!("{k}={v}"));
@@ -80,7 +96,7 @@ pub fn wrap(level: AccessLevel, inner: Launch, o: &SandboxOpts) -> Launch {
             args.push(o.l1_image.clone());
             args.push(inner.program.clone());
             args.extend(inner.args.iter().cloned());
-            Launch { program: rt, args, env: vec![], cwd: inner.cwd, home: None, inherit_env: false }
+            Launch { program: rt, args, env: vec![], cwd: inner.cwd, home: None, inherit_env: false, session_file: inner.session_file }
         }
     }
 }
@@ -131,11 +147,19 @@ mod tests {
             cwd: PathBuf::from("/work/job-1"),
             home: Some(PathBuf::from("/work/meta/home")),
             inherit_env: false,
+            session_file: None,
         }
     }
 
     fn opts() -> SandboxOpts {
-        SandboxOpts { l2_user: "idlehands".into(), l1_runtime: Some("podman".into()), l1_image: "node:22".into(), network: false }
+        SandboxOpts {
+            l2_user: "idlehands".into(),
+            l1_runtime: Some("podman".into()),
+            l1_image: "node:22".into(),
+            network: false,
+            container_name: Some("idlehands-job-x".into()),
+            worker_label: Some("dev-1".into()),
+        }
     }
 
     #[test]
@@ -170,6 +194,9 @@ mod tests {
         assert!(joined.contains("-v /work/job-1:/work"));
         assert!(joined.contains("-e A=1"));
         assert!(joined.contains("--cpu-shares 256"));
+        assert!(joined.contains("--name idlehands-job-x"), "named so it can be removed when the job ends");
+        assert!(joined.contains("--label idlehands.worker=dev-1"), "labelled so a crash leaves nothing behind");
+        assert!(joined.contains("--init"), "a real init reaps and forwards signals");
         assert!(joined.ends_with("node:22 npm test"));
     }
 

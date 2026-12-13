@@ -28,6 +28,8 @@ pub fn tools() -> Vec<Value> {
             json!({ "command": s("Shell command, e.g. `npm test`"), "cwd": s("Folder to run in (default: current)"),
                     "wait_seconds": { "type": "number", "description": "How long to wait for the result (default 600)" },
                     "secrets": { "type": "array", "items": { "type": "string" }, "description": "Env var names from your ~/.idlehands/secrets.env the command needs" },
+                    "get": { "type": "array", "items": { "type": "string" }, "description": "Extra files to bring back, globs inside the project, e.g. app/build/outputs/**/*.apk" },
+                    "no_files": { "type": "boolean", "description": "Send no files (the code is already on that machine)" },
                     "machine": s("Only run on this machine") }),
             &["command"],
         ),
@@ -40,6 +42,7 @@ pub fn tools() -> Vec<Value> {
                     "repo": s("Git URL to clone instead of sending the working tree"), "branch": s("Branch for repo"),
                     "send_working_tree": { "type": "boolean", "description": "Send the current git working tree (default true)" },
                     "apps": { "type": "array", "items": { "type": "string" }, "description": "Apps the machine must have, e.g. android-studio" },
+                    "get": { "type": "array", "items": { "type": "string" }, "description": "Extra files to bring back, globs inside the project, e.g. app/build/outputs/**/*.apk" },
                     "priority": s("urgent, normal or background"), "machine": s("Only run on this machine") }),
             &["prompt"],
         ),
@@ -106,6 +109,8 @@ pub async fn call(cfg: &Config, client: &Client, name: &str, a: &Value) -> Resul
                     priority: Priority::Normal,
                     secrets: arr(&a["secrets"]),
                     apps: vec![],
+                    collect: arr(&a["get"]),
+                    no_files: a["no_files"].as_bool().unwrap_or(false),
                 },
             )
             .await?;
@@ -151,6 +156,7 @@ pub async fn call(cfg: &Config, client: &Client, name: &str, a: &Value) -> Resul
                     apps: arr(&a["apps"]),
                     min_level: None,
                     max_minutes: 60,
+                    collect: arr(&a["get"]),
                 },
             )
             .await?;

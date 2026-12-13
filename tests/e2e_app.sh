@@ -46,7 +46,16 @@ IDLEHANDS_HOME="$B" "$BIN/idlehands" pair "$URL" "$C2" --name mate-mac --level L
 check "teammate joins the app's team" "[ -f $B/config.json ]"
 check "the app's built-in engine lends this machine" "wait_for \"IDLEHANDS_HOME=$B $BIN/idlehands machines | grep -q 'app-mac.*sharing'\" 30"
 bonjour() { local f="$T/dnssd.txt"; dns-sd -B _idlehands._tcp local. >"$f" 2>&1 & local p=$!; sleep 3; kill $p 2>/dev/null; wait $p 2>/dev/null; grep -q "E2E squad $PORT" "$f"; }
-check "team is visible on the network (Bonjour)" "bonjour"
+# Control: can this machine's network carry Bonjour at all? (CI VMs often block multicast.)
+dns-sd -R ctl-$PORT _idlehands-ctl._tcp local. 9 >/dev/null 2>&1 & CTL=$!
+sleep 1; dns-sd -B _idlehands-ctl._tcp local. >"$T/ctl.txt" 2>&1 & CB=$!; sleep 3; kill $CB $CTL 2>/dev/null; wait $CB $CTL 2>/dev/null
+if grep -q "ctl-$PORT" "$T/ctl.txt"; then
+  check "team is visible on the network (Bonjour)" "bonjour"
+  MDNS=1
+else
+  echo "  - skipped Bonjour checks: this machine's network carries no multicast (a control service was not visible either)"
+  MDNS=0
+fi
 
 echo "work sent by the teammate runs inside the app"
 OUT=$(IDLEHANDS_HOME="$B" "$BIN/idlehands" run --wait-secs 120 -- 'echo "ran-in-app pid=$$"; exit 3' 2>"$T/run.err"); CODE=$?
@@ -65,7 +74,7 @@ check "it said so in the log" "grep -q 'handed off; quitting' $A/logs/app.log"
 APP_PID=""
 check "quitting the app stops its team server" "wait_for '! curl -sf $URL/health >/dev/null' 10"
 gone() { local f="$T/dnssd2.txt"; dns-sd -B _idlehands._tcp local. >"$f" 2>&1 & local p=$!; sleep 3; kill $p 2>/dev/null; wait $p 2>/dev/null; ! grep "E2E squad $PORT" "$f" | grep -q " Add "; }
-check "the team says goodbye on the network when the app quits" "gone"
+[ "$MDNS" = 1 ] && check "the team says goodbye on the network when the app quits" "gone"
 check "no launch-at-login entry was created by the test" "! grep -rqs \"$T\" ~/Library/LaunchAgents"
 
 echo; echo "passed $PASS, failed $FAIL"

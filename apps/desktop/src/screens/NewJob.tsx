@@ -26,6 +26,7 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
   const [cli, setCli] = useState(remember.get("ih.cli") ?? "claude");
   const [login, setLogin] = useState<Login>((remember.get("ih.login") as Login) ?? "host_account");
   const [machine, setMachine] = useState(preset.machine ?? "");
+  const [collect, setCollect] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,9 +39,10 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
     setError(null);
     try {
       const f = useFolder ? folder : null;
+      const get = collect.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
       const id = mode === "command"
-        ? await api.sendCommand({ folder: f, command: command.trim(), machine: machine || null })
-        : await api.sendAgent({ folder: f, prompt: prompt.trim(), cli, login, machine: machine || null });
+        ? await api.sendCommand({ folder: f, command: command.trim(), machine: machine || null, collect: get })
+        : await api.sendAgent({ folder: f, prompt: prompt.trim(), cli, login, machine: machine || null, collect: get });
       remember.set("ih.mode", mode);
       remember.set("ih.cli", cli);
       remember.set("ih.login", login);
@@ -129,6 +131,12 @@ export default function NewJob({ ctx, preset, onClose, onSent }: {
             </select>
           </div>
         )}
+      </div>
+
+      <div className="field">
+        <label htmlFor="collect">Also bring back <span className="faint" style={{ fontWeight: 400 }}>(optional)</span></label>
+        <input id="collect" className="input mono" placeholder="app/build/outputs/**/*.apk" value={collect} onChange={(e) => setCollect(e.target.value)} />
+        <span className="hint">Logs and files the job creates always come back. List build outputs here that .gitignore would skip; separate several with commas.</span>
       </div>
 
       {mode === "agent" && (

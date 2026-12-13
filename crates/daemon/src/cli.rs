@@ -38,6 +38,12 @@ enum Cmd {
         machine: Option<String>,
         #[arg(long = "secret")]
         secrets: Vec<String>,
+        /// Also bring back these files (globs inside the project), e.g. 'app/build/outputs/**/*.apk'.
+        #[arg(long = "get")]
+        get: Vec<String>,
+        /// Send no files (the code is already on that machine); pair with --machine.
+        #[arg(long)]
+        no_files: bool,
         /// The command (put it after --).
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -64,6 +70,9 @@ enum Cmd {
         machine: Option<String>,
         #[arg(long, default_value = "normal")]
         priority: String,
+        /// Also bring back these files (globs inside the project).
+        #[arg(long = "get")]
+        get: Vec<String>,
         #[arg(long)]
         follow: bool,
     },
@@ -88,6 +97,13 @@ enum Cmd {
     },
     /// Copy a finished snapshot job's changed files into the current repo.
     Apply { id: String },
+    /// Save a job's result files (logs, outputs, --get files) into a folder.
+    Results {
+        id: String,
+        /// Where to put them (default: ./<job>-results).
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
     /// Team machines and their load.
     Machines,
     /// Jobs and cost per person, login option and lending machine.
@@ -173,7 +189,7 @@ fn parse_level(s: &str) -> Result<AccessLevel> {
 /// (Claude Code's MCP server, hooks and the in-job guard all call the app binary).
 pub const COMMANDS: &[&str] = &[
     "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "confirm", "apply", "machines", "usage",
-    "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login",
+    "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login", "results",
     "install-claude", "doctor", "help", "--help", "-h", "--version", "-V",
 ];
 
@@ -216,7 +232,7 @@ async fn real_main(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Daemon => worker::run(Config::load()?).await?,
-        Cmd::Run { wait_secs, machine, secrets, command } => {
+        Cmd::Run { wait_secs, machine, secrets, get, no_files, command } => {
             let cfg = Config::load()?;
             let c = client(&cfg);
             let cmd = command.join(" ");
@@ -229,6 +245,8 @@ async fn real_main(cli: Cli) -> Result<()> {
                 priority: Priority::Normal,
                 secrets,
                 apps: vec![],
+                collect: get,
+                no_files,
             })
             .await?;
             eprintln!("idlehands: {id} submitted; waiting for a free machine…");
@@ -256,7 +274,7 @@ async fn real_main(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Delegate { prompt, cli: agent, login, repo, branch, no_tree, apps, secrets, machine, priority, follow } => {
+        Cmd::Delegate { prompt, cli: agent, login, repo, branch, no_tree, apps, secrets, machine, priority, get, follow } => {
             let cfg = Config::load()?;
             let c = client(&cfg);
             let cwd = std::env::current_dir()?;
@@ -276,6 +294,7 @@ async fn real_main(cli: Cli) -> Result<()> {
                 apps,
                 min_level: None,
                 max_minutes: 60,
+                collect: get,
             })
             .await?;
             println!("{id} submitted");
@@ -314,6 +333,11 @@ async fn real_main(cli: Cli) -> Result<()> {
             }
             let _: Value = client(&Config::load()?).post(&format!("/v1/jobs/{id}/confirm"), &json!({ "proceed": proceed })).await?;
             println!("{id}: {}", if proceed { "will continue" } else { "cancelled" });
+        }
+        Cmd::Results { id, to } => {
+            let dest = to.unwrap_or_else(|| PathBuf::from(format!("{id}-results")));
+            let n = save_results(&client(&Config::load()?), &id, &dest).await?;
+            println!("Saved {n} file(s) from {id} into {}", dest.display());
         }
         Cmd::Apply { id } => {
             let (n, root) = apply_job(&client(&Config::load()?), &id, &std::env::current_dir()?).await?;
@@ -405,6 +429,24 @@ async fn real_main(cli: Cli) -> Result<()> {
         Cmd::Doctor => doctor().await?,
     }
     Ok(())
+}
+
+/// Save a job's latest result files into `dest` (created; must be empty or new).
+pub async fn save_results(c: &Client, id: &str, dest: &std::path::Path) -> Result<usize> {
+    let j: Value = c.get(&format!("/v1/jobs/{id}")).await?;
+    let blob = j["resume_ref"].as_str().and_then(|r| r.strip_prefix("blob:")).context("this job has no result files yet")?;
+    let bytes = c.get_blob(blob).await?;
+    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
+        bail!("{} already has files in it; choose an empty folder", dest.display());
+    }
+    workspace::extract(&bytes, dest)?;
+    Ok(count_files(dest))
+}
+
+fn count_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| if e.path().is_dir() { count_files(&e.path()) } else { 1 }).sum())
+        .unwrap_or(0)
 }
 
 /// Copy a finished snapshot job's result files into the repo that contains `dir`.
