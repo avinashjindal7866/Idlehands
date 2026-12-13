@@ -234,21 +234,38 @@ mod imp {
         }
     }
 
-    /// Run the admin setup script with a UAC prompt (or directly when already elevated).
+    /// Run the admin setup script: directly when already elevated, otherwise
+    /// through a UAC prompt. Its output is kept so a failure says why.
     pub fn run_setup(script: &str) -> anyhow::Result<()> {
-        let path = std::env::temp_dir().join(format!("idlehands-setup-{}.ps1", std::process::id()));
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("idlehands-setup-{}.ps1", std::process::id()));
+        let log = dir.join(format!("idlehands-setup-{}.log", std::process::id()));
         std::fs::write(&path, script)?;
-        let p = path.display().to_string().replace('\'', "''");
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{p}'; exit $p.ExitCode"),
-            ])
-            .output()?;
+        let q = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+        let (sp, lp) = (q(&path), q(&log));
+        let inner = format!("try {{ & {{ . '{sp}' }} *> '{lp}' }} catch {{ ($_ | Out-String) | Out-File -Append -FilePath '{lp}'; exit 1 }}");
+        let elevated = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let status = if elevated {
+            std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &inner]).status()?
+        } else {
+            let wrapped = inner.replace('\'', "''");
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{wrapped}'; exit $p.ExitCode"),
+                ])
+                .status()?
+        };
+        let output = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_file(&path);
-        if !out.status.success() {
-            anyhow::bail!("Safe mode setup did not finish (cancelled, or {})", String::from_utf8_lossy(&out.stderr).trim());
+        let _ = std::fs::remove_file(&log);
+        if !status.success() || !output.contains("Safe mode is ready.") {
+            anyhow::bail!("Safe mode setup did not finish (cancelled, or it failed):\n{}", output.trim());
         }
         Ok(())
     }
