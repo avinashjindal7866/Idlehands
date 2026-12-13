@@ -252,6 +252,14 @@ mod imp {
         }
     }
 
+    /// Windows PowerShell 5.1, with its own module path: a PSModulePath inherited
+    /// from PowerShell 7 makes its built-in modules (ConvertTo-SecureString…) fail to load.
+    fn ps() -> std::process::Command {
+        let mut c = std::process::Command::new("powershell");
+        c.env_remove("PSModulePath");
+        c
+    }
+
     /// Run the admin setup script: directly when already elevated, otherwise
     /// through a UAC prompt. Its output is kept so a failure says why.
     pub fn run_setup(script: &str) -> anyhow::Result<()> {
@@ -265,18 +273,18 @@ mod imp {
         // -EncodedCommand (UTF-16LE, base64) carries the command through every layer
         // of Windows command-line quoting untouched, including Start-Process.
         let encoded = super::encode_ps(&inner);
-        let elevated = std::process::Command::new("powershell")
+        let elevated = ps()
             .args(["-NoProfile", "-EncodedCommand", &super::encode_ps("if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }")])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         let status = if elevated {
-            std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded]).status()?
+            ps().args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded]).status()?
         } else {
             let outer = format!(
                 "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'); exit $p.ExitCode"
             );
-            std::process::Command::new("powershell").args(["-NoProfile", "-EncodedCommand", &super::encode_ps(&outer)]).status()?
+            ps().args(["-NoProfile", "-EncodedCommand", &super::encode_ps(&outer)]).status()?
         };
         let output = super::decode_text(&std::fs::read(&log).unwrap_or_default());
         let _ = std::fs::remove_file(&path);

@@ -186,6 +186,7 @@ pub fn l2_firewall_blocks(user: &str) -> bool {
     if cfg!(windows) {
         // The per-account outbound rule Safe mode setup creates.
         return std::process::Command::new("powershell")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-Command", "if (Get-NetFirewallRule -DisplayName 'Idlehands jobs: no direct internet' -ErrorAction SilentlyContinue | Where-Object Enabled -eq 'True') { exit 0 } else { exit 1 }"])
             .output()
             .map(|o| o.status.success())
