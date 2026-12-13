@@ -192,13 +192,12 @@ pub fn l2_firewall_blocks(user: &str) -> bool {
             .unwrap_or(false)
             && !user.is_empty();
     }
-    let probe = "exec 3<>/dev/tcp/1.1.1.1/443 2>/dev/null && echo open || echo blocked";
-    let out = std::process::Command::new("sudo")
-        .args(["-n", "-u", user, "--", "/bin/bash", "-c", &format!("( {probe} ) & p=$!; sleep 4; kill $p 2>/dev/null && echo blocked; wait $p 2>/dev/null; exit 0")])
-        .output();
+    // The same check as a job would make: a direct HTTPS request that ignores the proxy.
+    let probe = "curl -s -m 5 --noproxy '*' -o /dev/null https://example.com && echo open || echo blocked";
+    let out = std::process::Command::new("sudo").args(["-n", "-u", user, "--", "/bin/sh", "-c", probe]).current_dir("/").output();
     out.map(|o| {
         let t = String::from_utf8_lossy(&o.stdout);
-        o.status.success() && t.contains("blocked") && !t.contains("open")
+        t.contains("blocked") && !t.contains("open")
     })
     .unwrap_or(false)
 }

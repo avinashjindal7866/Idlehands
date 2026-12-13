@@ -1613,6 +1613,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     fn launch(cmd: &str) -> Launch {
         Launch { program: "/bin/sh".into(), args: vec!["-c".into(), cmd.into()], env: vec![("X".into(), "42".into())], cwd: std::env::temp_dir(), home: None, inherit_env: true, session_file: None, run_as: None }
     }

@@ -70,7 +70,7 @@ if command -v curl >/dev/null; then
   OUT=$(run 'curl -s -m 8 -o /dev/null https://example.com && echo proxy-open || echo proxy-blocked')
   check "the proxy refuses sites that are not allowlisted" 'grep -q proxy-blocked <<<"$OUT"'
   ih l2 doctor > "$T/doctor2.txt" 2>&1
-  check "doctor confirms the firewall" "grep -q 'firewall on' $T/doctor2.txt"
+  check "doctor confirms the firewall" "grep -q 'firewall on' $T/doctor2.txt" || cat "$T/doctor2.txt"
 fi
 J=$(cd "$REPO" && ih me run --wait-secs 1 -- 'perl -e "setpgrp(0,0); sleep 300" & echo started' 2>&1 | sed -n 's/.*\(job-[a-z0-9]*\) submitted.*/\1/p' | head -1)
 check "a job with a background process finishes" "wait_for 'status_is $J done' 60"

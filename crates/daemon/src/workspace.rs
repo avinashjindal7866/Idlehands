@@ -295,6 +295,7 @@ pub fn push_result_branch(dir: &Path, job_id: &str, message: &str) -> Result<Opt
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
@@ -385,6 +386,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(out.path().join("link.txt")).unwrap().file_type().is_symlink());
     }
 
+    #[cfg(unix)]
     fn tar_of(dir: &Path, args: &[&str]) -> Vec<u8> {
         let out = Command::new("tar").arg("-czf").arg("-").args(args).current_dir(dir).output().unwrap();
         assert!(out.status.success());
