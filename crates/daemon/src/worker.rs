@@ -722,7 +722,7 @@ type Output = (&'static str, Box<dyn tokio::io::AsyncRead + Unpin + Send>);
 /// A started job process, however it was started.
 enum Running {
     /// Started directly, in its own session / Job Object.
-    Normal(tokio::process::Child, crate::platform::ProcessGroup),
+    Normal(Box<tokio::process::Child>, crate::platform::ProcessGroup),
     /// Windows Safe mode: started as the hidden account (winsafe.rs).
     #[cfg(windows)]
     AsUser(Arc<crate::winsafe::AsUser>, tokio::sync::oneshot::Receiver<Option<i32>>, Option<Option<i32>>),
@@ -761,7 +761,7 @@ impl Running {
         if let Some(e) = child.stderr.take() {
             outs.push(("stderr", Box::new(e)));
         }
-        Ok((Running::Normal(child, group), outs))
+        Ok((Running::Normal(Box::new(child), group), outs))
     }
 
     fn pid(&self) -> u32 {
