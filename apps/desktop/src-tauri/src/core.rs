@@ -718,15 +718,20 @@ impl Core {
         let mut l2 = cfg.clone();
         l2.sharing.level = AccessLevel::L2;
         let script = l2_admin_script(&sandbox::l2_setup_commands(&cfg.sharing.l2_user, &worker::work_root(&l2), &owner));
-        if !cfg!(target_os = "macos") {
+        let out = if cfg!(target_os = "macos") {
+            std::process::Command::new("osascript")
+                .args(["-e", &format!("do shell script \"{}\" with administrator privileges", applescript_escape(&script))])
+                .output()?
+        } else if cfg!(target_os = "linux") && sandbox::which("pkexec").is_some() {
+            // The desktop's own password prompt (polkit).
+            std::process::Command::new("pkexec").args(["/bin/sh", "-c", &script]).output()?
+        } else {
             bail!("Run these in a terminal as an administrator:\n{script}");
-        }
-        let out = std::process::Command::new("osascript")
-            .args(["-e", &format!("do shell script \"{}\" with administrator privileges", applescript_escape(&script))])
-            .output()?;
+        };
         if !out.status.success() {
             let e = String::from_utf8_lossy(&out.stderr);
-            if e.contains("-128") {
+            // -128: macOS prompt cancelled; 126: pkexec prompt dismissed.
+            if e.contains("-128") || out.status.code() == Some(126) {
                 bail!("Cancelled");
             }
             bail!("Setup failed: {}", e.trim());

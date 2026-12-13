@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# End-to-end test of the packaged desktop app (macOS): the real Idlehands.app
+# End-to-end test of the packaged desktop app (macOS and Linux): the real app
 # hosts the team (its own coordinator + Bonjour advert) and lends this machine
 # through its built-in engine. A CLI "teammate" sends it work.
 #   tests/e2e_app.sh   (builds the app first if it is missing)
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/target/release/bundle/macos/Idlehands.app"
-[ -d "$APP" ] || (cd "$ROOT/apps/desktop" && npx tauri build --bundles app >/dev/null) || exit 1
+if [ "$(uname)" = Darwin ]; then
+  MAC=1; APP="$ROOT/target/release/bundle/macos/Idlehands.app"; EXE="$APP/Contents/MacOS/idlehands-desktop"
+  [ -d "$APP" ] || (cd "$ROOT/apps/desktop" && npx tauri build --bundles app >/dev/null) || exit 1
+else
+  MAC=0; EXE="$ROOT/target/release/idlehands-desktop"
+  [ -x "$EXE" ] || (cd "$ROOT/apps/desktop" && npx tauri build --bundles deb >/dev/null) || exit 1
+  # One virtual display and one session bus for every launch (single-instance uses D-Bus).
+  Xvfb :97 -screen 0 1280x800x24 >/dev/null 2>&1 & export DISPLAY=:97
+  eval "$(dbus-launch --sh-syntax)"
+fi
+GUI_ENV="DISPLAY=${DISPLAY:-} DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}"
 cargo build -q --release --manifest-path "$ROOT/Cargo.toml" -p idlehands -p idlehands-server || exit 1
-EXE="$APP/Contents/MacOS/idlehands-desktop"
 BIN="$ROOT/target/release"
 T="$(mktemp -d)"; PORT=$((20000 + RANDOM % 20000)); URL="http://127.0.0.1:$PORT"
 PASS=0; FAIL=0
@@ -43,7 +51,7 @@ echo "launch Idlehands.app in the background, as Finder/login would: almost no e
 # A login shell whose profile adds a tool folder to PATH (like Homebrew or the Android SDK).
 mkdir -p "$T/tools"; printf '#!/bin/sh\necho tool-from-login-shell\n' > "$T/tools/ih-marker-tool"; chmod +x "$T/tools/ih-marker-tool"
 printf '#!/bin/sh\nexport PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin"\nexport JAVA_TOOL_OPTIONS=-Dfrom.login.shell=1\nshift 3; eval "$1"\n' "$T/tools" > "$T/loginsh"; chmod +x "$T/loginsh"
-env -i HOME="$HOME" USER="$USER" SHELL="$T/loginsh" PATH=/usr/bin:/bin IDLEHANDS_HOME="$A" "$EXE" --background >"$T/app.out" 2>&1 & APP_PID=$!
+env -i $GUI_ENV HOME="$HOME" USER="$USER" SHELL="$T/loginsh" PATH=/usr/bin:/bin IDLEHANDS_HOME="$A" "$EXE" --background >"$T/app.out" 2>&1 & APP_PID=$!
 check "the app hosts the team server" "wait_for \"curl -sf $URL/health >/dev/null\" 30"
 IDLEHANDS_HOME="$B" "$BIN/idlehands" pair "$URL" "$C2" --name mate-mac --level L3 >/dev/null
 check "teammate joins the app's team" "[ -f $B/config.json ]"
@@ -75,12 +83,17 @@ check "and its other settings (e.g. Java certificate options)" 'grep -q "jto=-Df
 check "the app logged that it loaded them" "grep -q 'login shell environment loaded' $A/logs/app.log"
 
 echo "invite links"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null
-open -g "idlehands://join?url=http%3A%2F%2F127.0.0.1%3A9&code=ABCDE-FGHJK" 2>/dev/null
+if [ "$MAC" = 1 ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null
+  open -g "idlehands://join?url=http%3A%2F%2F127.0.0.1%3A9&code=ABCDE-FGHJK" 2>/dev/null
+else
+  # What the desktop's link handler does: start the app with the link; the running copy receives it.
+  env $GUI_ENV IDLEHANDS_HOME="$A" "$EXE" "idlehands://join?url=http%3A%2F%2F127.0.0.1%3A9&code=ABCDE-FGHJK" >/dev/null 2>&1 &
+fi
 check "a clicked idlehands:// invite link reaches the app" "wait_for \"grep -q 'join link received' $A/logs/app.log\" 15"
 
 echo "single instance and clean shutdown"
-IDLEHANDS_HOME="$A" "$EXE" --background >/dev/null 2>&1 & SECOND=$!
+env $GUI_ENV IDLEHANDS_HOME="$A" "$EXE" --background >/dev/null 2>&1 & SECOND=$!
 sleep 4
 check "a second copy of the app exits instead of running twice" "! kill -0 $SECOND 2>/dev/null"
 check "the app keeps its log in ~/.idlehands/logs" "[ -s $A/logs/app.log ]"
@@ -90,7 +103,7 @@ check "it said so in the log" "grep -q 'handed off; quitting' $A/logs/app.log"
 APP_PID=""
 check "quitting the app stops its team server" "wait_for '! curl -sf $URL/health >/dev/null' 10"
 [ "$MDNS" = 1 ] && check "the team disappears from the network when the app quits" "wait_for \"! seen 'E2E squad $PORT'\" 10"
-check "no launch-at-login entry was created by the test" "! grep -rqs \"$T\" ~/Library/LaunchAgents"
+check "no launch-at-login entry was created by the test" "! grep -rqs \"$T\" ~/Library/LaunchAgents ~/.config/autostart 2>/dev/null"
 
 echo; echo "passed $PASS, failed $FAIL"
 [ $FAIL -eq 0 ]
