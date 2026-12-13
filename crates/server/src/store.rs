@@ -1669,7 +1669,7 @@ mod tests {
         spec.needs.apps = vec!["xcode".into()];
         let id = s.submit(&me, spec, 10).unwrap();
         hb(&s, &a, 20, vec![]);
-        assert!(s.job(&id).unwrap().unwrap().waiting_reason.unwrap().contains("missing a required app"));
+        assert!(s.job(&id).unwrap().unwrap().waiting_reason.unwrap().contains("no xcode"));
     }
 
     #[test]
