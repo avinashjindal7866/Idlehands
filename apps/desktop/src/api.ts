@@ -59,6 +59,7 @@ export interface Machine {
   telemetry: { cpu_pct: number; mem_pct: number; on_battery: boolean; battery_pct: number | null; owner_idle_secs: number; paused: boolean };
   manifest: { level: Level; clis: { name: string; version?: string | null }[]; os: string } | null;
   running_jobs: string[];
+  running?: { id: string; requester: string; title: string; started_ms: number | null }[];
 }
 
 export interface Job {
@@ -174,6 +175,7 @@ export const api = {
   sendAgent: (req: { folder: string | null; prompt: string; cli: string; login: Login; machine: string | null; collect: string[] }) => call<string>("send_agent", { req }),
   saveResults: (id: string, folder: string) => call<{ files: number; folder: string }>("save_results", { id, folder }),
   cancel: (id: string) => call<void>("cancel", { id }),
+  evict: (id: string) => call<void>("evict", { id }),
   confirm: (id: string, proceed: boolean) => call<void>("confirm", { id, proceed }),
   apply: (id: string, folder: string) => call<{ files: number; folder: string }>("apply", { id, folder }),
   invite: (name: string) => call<Invite>("invite", { name }),
@@ -206,7 +208,8 @@ const mockMachines: Machine[] = [
   {
     id: "avinash-mac-ypky", name: "avinash-mac", user: "avinash", online: true, available: true, last_seen_ms: now,
     telemetry: { cpu_pct: 18, mem_pct: 41, on_battery: false, battery_pct: 92, owner_idle_secs: 4, paused: false },
-    manifest: { level: "L2", clis: [{ name: "claude" }, { name: "cursor-agent" }], os: "macos" }, running_jobs: [],
+    manifest: { level: "L2", clis: [{ name: "claude" }, { name: "cursor-agent" }], os: "macos" }, running_jobs: ["job-r8f2kq1z"],
+    running: [{ id: "job-r8f2kq1z", requester: "rahul", title: "./gradlew :app:testDebugUnitTest", started_ms: now - 6 * 60_000 }],
   },
   {
     id: "rahul-mbp-x1", name: "rahul-mbp", user: "rahul", online: true, available: true, last_seen_ms: now,

@@ -67,6 +67,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/jobs/{id}/events", get(events).post(post_events))
         .route("/v1/jobs/{id}/release", post(release))
         .route("/v1/jobs/{id}/cancel", post(cancel))
+        .route("/v1/jobs/{id}/evict", post(evict))
         .route("/v1/jobs/{id}/confirm", post(confirm))
         .route("/v1/jobs/{id}/secret-request", post(secret_request))
         .route("/v1/jobs/{id}/secret-delivery", post(secret_delivery))
@@ -115,6 +116,12 @@ async fn invite(State(s): State<Shared>, h: HeaderMap, Json(b): Json<InviteBody>
     let now = now_ms();
     let code = store(&s).invite_by(&d.user, b.user.trim(), DAY, now)?;
     Ok(Json(json!({ "user": b.user.trim(), "code": code, "expires_ms": now + DAY })))
+}
+
+async fn evict(State(s): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Res<Value> {
+    let d = auth(&s, &h)?;
+    store(&s).evict(&d, &id, now_ms())?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn heartbeat(State(s): State<Shared>, h: HeaderMap, Json(b): Json<HeartbeatRequest>) -> Res<Value> {

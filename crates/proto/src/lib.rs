@@ -271,6 +271,9 @@ pub struct LeaseRef {
 pub struct HeartbeatResponse {
     pub assignments: Vec<Assignment>,
     pub revoke: Vec<Revoke>,
+    /// Jobs this machine's owner moved elsewhere: hand off with progress, like a pause.
+    #[serde(default)]
+    pub handoff: Vec<Revoke>,
     pub secret_requests: Vec<SecretRequest>,
     pub secret_deliveries: Vec<SecretDelivery>,
 }

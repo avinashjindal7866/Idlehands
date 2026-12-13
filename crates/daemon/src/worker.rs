@@ -352,6 +352,12 @@ pub async fn run(mut cfg: Config) -> Result<()> {
                         let _ = j.stop.send(Some(StopReason::Revoked(r.reason)));
                     }
                 }
+                for h in resp.handoff {
+                    if let Some(j) = jobs.get(&h.job_id) {
+                        tracing::info!("moving {} elsewhere: {}", h.job_id, h.reason);
+                        let _ = j.stop.send(Some(StopReason::Handoff(h.reason)));
+                    }
+                }
                 for sr in resp.secret_requests {
                     answer_secret_request(&ctx, sr).await;
                 }

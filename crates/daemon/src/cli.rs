@@ -91,6 +91,8 @@ enum Cmd {
         follow: bool,
     },
     Cancel { id: String },
+    /// Move a teammate's job off this machine (it continues elsewhere with its progress).
+    Evict { id: String },
     /// Answer a job paused before an interrupted once-only action.
     Confirm {
         id: String,
@@ -194,7 +196,7 @@ fn parse_level(s: &str) -> Result<AccessLevel> {
 /// Subcommands the desktop app forwards here when it is started as `idlehands <cmd>`
 /// (Claude Code's MCP server, hooks and the in-job guard all call the app binary).
 pub const COMMANDS: &[&str] = &[
-    "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "confirm", "apply", "machines", "usage",
+    "pair", "daemon", "run", "delegate", "jobs", "job", "logs", "cancel", "evict", "confirm", "apply", "machines", "usage",
     "status", "pause", "resume", "inbox", "send", "task", "mcp", "hook", "guard-hook", "setup-l2", "profile-login", "results",
     "install-claude", "doctor", "discover", "help", "--help", "-h", "--version", "-V",
 ];
@@ -338,6 +340,10 @@ async fn real_main(cli: Cli) -> Result<()> {
             let _: Value = client(&Config::load()?).post(&format!("/v1/jobs/{id}/cancel"), &json!({})).await?;
             println!("{id} cancelled");
         }
+        Cmd::Evict { id } => {
+            client(&Config::load()?).post::<_, Value>(&format!("/v1/jobs/{id}/evict"), &json!({})).await?;
+            println!("{id} will hand off within a few seconds and continue on another machine.");
+        }
         Cmd::Confirm { id, proceed, cancel } => {
             if proceed == cancel {
                 bail!("say --proceed or --cancel");
@@ -394,6 +400,11 @@ async fn real_main(cli: Cli) -> Result<()> {
                 t.owner_idle_secs);
             println!("lending: {} ({})", if d.available && cfg.sharing.enabled { "yes" } else { "no" }, d.reason);
             if let Err(e) = worker::level_ready(&cfg, &sandbox::detect_runtime()) { println!("warning: {e}"); }
+            if let Ok(ms) = client(&cfg).get::<Vec<Value>>("/v1/machines").await {
+                for r in ms.iter().filter(|m| m["id"] == cfg.device_id.as_str()).flat_map(|m| m["running"].as_array().cloned().unwrap_or_default()) {
+                    println!("running here: {} for {}: {}  (move it with `idlehands evict {}`)", r["id"].as_str().unwrap_or("?"), r["requester"].as_str().unwrap_or("?"), r["title"].as_str().unwrap_or(""), r["id"].as_str().unwrap_or("?"));
+                }
+            }
         }
         Cmd::Pause => {
             std::fs::create_dir_all(config::home())?;

@@ -64,6 +64,7 @@ export default function Home({ ctx }: { ctx: Ctx }) {
   const others = machines.filter((m) => m.id !== status.device_id);
   const freeCount = others.filter((m) => machineState(m) === "sharing").length;
   const jobs = ov.jobs ?? [];
+  const here = machines.find((m) => m.id === status.device_id)?.running ?? [];
   const state = l.paused ? { dot: "", text: "Paused" } : l.lending ? { dot: "ok", text: "Lending spare power" } : { dot: "warn", text: "Not lending right now" };
 
   return (
@@ -108,6 +109,27 @@ export default function Home({ ctx }: { ctx: Ctx }) {
             {reserve != null && <div className="legend"><span><i />{reserve}% of CPU stays yours</span>{l.on_battery && <span>On battery</span>}</div>}
           </div>
         </div>
+
+        {here.length > 0 && (
+          <section className="section">
+            <div className="section-head"><h2>On this Mac now</h2><span className="faint">Teammates' work using your spare power</span></div>
+            <div className="card jobs-list">
+              {here.map((r) => (
+                <div key={r.id} className="job-row" style={{ cursor: "default" }}>
+                  <span className="kind-icon"><Icon name="hand" size={13} /></span>
+                  <div className="grow">
+                    <div className="job-title ellipsis">{r.title}</div>
+                    <div className="job-sub">{r.requester}{r.started_ms ? ` · started ${ago(r.started_ms)}` : ""}</div>
+                  </div>
+                  <button className="btn small" onClick={async () => {
+                    try { await api.evict(r.id); toast(`Moving ${r.requester}'s job to another machine. They keep its progress.`); } catch (e) { toast(String(e), true); }
+                  }}>Move elsewhere</button>
+                  <span />
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         <section className="section">
           <div className="section-head">

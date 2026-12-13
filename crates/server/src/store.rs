@@ -86,6 +86,15 @@ pub struct JobRow {
     pub waiting_reason: Option<String>,
 }
 
+/// A job running on a machine, as its owner and teammates see it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RunningHere {
+    pub id: String,
+    pub requester: String,
+    pub title: String,
+    pub started_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MachineInfo {
     pub id: String,
@@ -97,6 +106,8 @@ pub struct MachineInfo {
     pub telemetry: Telemetry,
     pub manifest: Option<Manifest>,
     pub running_jobs: Vec<String>,
+    /// Who is using this machine right now, and for what.
+    pub running: Vec<RunningHere>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -221,6 +232,9 @@ CREATE TABLE IF NOT EXISTS secret_requests(
 CREATE TABLE IF NOT EXISTS host_usage(
   device_id TEXT NOT NULL, day INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(device_id, day));
 CREATE TABLE IF NOT EXISTS team(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evictions(
+  job_id TEXT NOT NULL, device_id TEXT NOT NULL, by_user TEXT NOT NULL, at_ms INTEGER NOT NULL,
+  delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job_id, device_id));
 CREATE TABLE IF NOT EXISTS blobs(
   id TEXT PRIMARY KEY, size INTEGER NOT NULL, owner TEXT NOT NULL, created_ms INTEGER NOT NULL);
 "#;
@@ -458,8 +472,22 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, name, user, avail, seen, tel, man) = row?;
-            let mut js = self.conn.prepare("SELECT id FROM jobs WHERE status='running' AND machine=?1")?;
-            let running_jobs = js.query_map(params![id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            let mut js = self.conn.prepare("SELECT id, requester, spec_json, started_ms FROM jobs WHERE status='running' AND machine=?1 ORDER BY started_ms")?;
+            let running: Vec<RunningHere> = js
+                .query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(id, requester, spec, started)| {
+                    let title = serde_json::from_str::<JobSpec>(&spec)
+                        .map(|s| match s.kind {
+                            JobKind::Command { command } => command,
+                            JobKind::Agent { prompt, .. } => prompt,
+                        })
+                        .unwrap_or_default();
+                    RunningHere { id, requester, title: truncate(title.lines().next().unwrap_or(""), 80), started_ms: started.map(|t| t as u64) }
+                })
+                .collect();
+            let running_jobs = running.iter().map(|r| r.id.clone()).collect();
             out.push(MachineInfo {
                 online: now.saturating_sub(seen as u64) <= self.offline_ms,
                 id,
@@ -470,6 +498,7 @@ impl Store {
                 telemetry: tel.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
                 manifest: man.and_then(|s| serde_json::from_str(&s).ok()),
                 running_jobs,
+                running,
             });
         }
         Ok(out)
@@ -503,6 +532,22 @@ impl Store {
             };
             if let Some(reason) = reason {
                 resp.revoke.push(Revoke { job_id: lr.job_id.clone(), epoch: lr.epoch, reason });
+            }
+        }
+
+        // Jobs this machine's owner asked to move elsewhere.
+        {
+            let mut st = self.conn.prepare(
+                "SELECT e.job_id, j.epoch, e.by_user FROM evictions e JOIN jobs j ON j.id=e.job_id
+                 WHERE e.device_id=?1 AND e.delivered=0 AND j.status='running' AND j.machine=?1",
+            )?;
+            let rows = st.query_map(params![dev.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+            for row in rows {
+                let (job_id, epoch, by) = row?;
+                resp.handoff.push(Revoke { job_id, epoch: epoch as u64, reason: format!("{by}, the owner of this machine, needs it") });
+            }
+            for h in &resp.handoff {
+                self.conn.execute("UPDATE evictions SET delivered=1 WHERE job_id=?1 AND device_id=?2", params![h.job_id, dev.id])?;
             }
         }
 
@@ -589,6 +634,11 @@ impl Store {
         })
     }
 
+    fn avoided(&self, job_id: &str) -> R<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT device_id FROM evictions WHERE job_id=?1")?;
+        Ok(st.query_map(params![job_id], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
     fn queued_jobs(&self) -> R<Vec<QueuedJob>> {
         let mut st = self.conn.prepare(
             "SELECT id, requester, origin_device, spec_json, created_ms, previous_machine FROM jobs WHERE status='queued'",
@@ -603,7 +653,7 @@ impl Store {
                 r.get::<_, Option<String>>(5)?,
             ))
         })?;
-        let mut out = Vec::new();
+        let mut out: Vec<QueuedJob> = Vec::new();
         for row in rows {
             let (id, requester, origin_device, spec, created, prev) = row?;
             out.push(QueuedJob {
@@ -613,7 +663,11 @@ impl Store {
                 spec: serde_json::from_str(&spec)?,
                 created_ms: created as u64,
                 previous_machine: prev,
+                avoid: vec![],
             });
+        }
+        for q in out.iter_mut() {
+            q.avoid = self.avoided(&q.id)?;
         }
         Ok(out)
     }
@@ -854,6 +908,25 @@ impl Store {
             }
         }
         Ok(ids.len())
+    }
+
+    /// The owner of the machine running `job_id` moves it elsewhere. `dev` may be
+    /// that machine or another device of the same person.
+    pub fn evict(&self, dev: &Device, job_id: &str, now: u64) -> R<()> {
+        let j = self.job(job_id)?.ok_or_else(|| ApiErr::new(404, "no such job"))?;
+        if j.status != JobStatus::Running {
+            return Err(ApiErr::new(409, format!("job is {}, not running", j.status.as_str())));
+        }
+        let machine = j.machine.clone().unwrap_or_default();
+        let owner: Option<String> = self.conn.query_row("SELECT user FROM devices WHERE id=?1", params![machine], |r| r.get(0)).optional()?;
+        if owner.as_deref() != Some(dev.user.as_str()) {
+            return Err(ApiErr::new(403, "only the owner of the machine running a job can move it off"));
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO evictions(job_id, device_id, by_user, at_ms, delivered) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![job_id, machine, dev.user, now as i64],
+        )?;
+        Ok(())
     }
 
     pub fn cancel(&self, user: &str, job_id: &str, now: u64) -> R<()> {
@@ -1275,6 +1348,38 @@ mod tests {
         let code = s.create_invite("avinash", 60_000, 0).unwrap();
         let typed = format!(" {} ", code.replace('-', " ").to_lowercase());
         assert!(s.pair(&typed, "mac", KEY, 1).is_ok(), "lower case, spaces instead of the dash");
+    }
+
+    #[test]
+    fn the_lender_sees_who_runs_what_and_can_move_one_job_off() {
+        let s = Store::open_in_memory().unwrap();
+        let me = device(&s, "avinash", "avinash-mac");
+        let rahul = device(&s, "rahul", "rahul-mac");
+        let rahul_laptop2 = device(&s, "rahul", "rahul-air");
+        let priya = device(&s, "priya", "priya-mac");
+        let mut spec = cmd_spec();
+        spec.kind = JobKind::Command { command: "npm test -- --runInBand\nsecond line".into() };
+        spec.needs.machine = Some(rahul.id.clone());
+        let id = s.submit(&me, spec, 2).unwrap();
+        assert_eq!(hb(&s, &rahul, 3, vec![]).assignments.len(), 1);
+        let m = s.machines(4).unwrap().into_iter().find(|m| m.id == rahul.id).unwrap();
+        assert_eq!(m.running.len(), 1);
+        assert_eq!(m.running[0].requester, "avinash");
+        assert_eq!(m.running[0].title, "npm test -- --runInBand", "first line only");
+
+        assert_eq!(s.evict(&me, &id, 5).unwrap_err().status, 403, "the requester is not the lender");
+        assert_eq!(s.evict(&priya, &id, 5).unwrap_err().status, 403, "another lender cannot either");
+        s.evict(&rahul_laptop2, &id, 5).unwrap(); // the owner, from another of his devices
+        let lease = || vec![LeaseRef { job_id: id.clone(), epoch: 1 }];
+        let r = hb(&s, &rahul, 6, lease());
+        assert_eq!(r.handoff.len(), 1, "the machine is told to hand the job off");
+        assert!(r.handoff[0].reason.contains("owner of this machine"));
+        assert!(hb(&s, &rahul, 7, lease()).handoff.is_empty(), "told once");
+        s.release(&rahul, &id, 1, "owner needs it", Some("50% done"), 8).unwrap();
+        // Requeued; it never goes back to the machine that moved it off.
+        let q = s.queued_jobs().unwrap().into_iter().find(|q| q.id == id).unwrap();
+        assert_eq!(q.avoid, vec![rahul.id.clone()]);
+        assert_eq!(s.evict(&rahul, "job-none", 11).unwrap_err().status, 404);
     }
 
     #[test]

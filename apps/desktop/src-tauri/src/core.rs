@@ -225,6 +225,8 @@ pub struct Core {
     advert: Arc<Mutex<Option<discovery::Advert>>>,
     local: Arc<Mutex<Local>>,
     sampler_started: Mutex<bool>,
+    /// Teammates' jobs running on this machine right now (from the last overview).
+    here: Mutex<Vec<Value>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -467,7 +469,11 @@ impl Core {
         let c = client(&cfg);
         let (team, machines, jobs) = tokio::join!(c.get::<Value>("/v1/team"), c.get::<Value>("/v1/machines"), c.get::<Value>("/v1/jobs"));
         match (team, machines, jobs) {
-            (Ok(t), Ok(m), Ok(j)) => json!({ "online": true, "team": t, "machines": m, "jobs": j }),
+            (Ok(t), Ok(m), Ok(j)) => {
+                let here = m.as_array().and_then(|ms| ms.iter().find(|x| x["id"] == cfg.device_id.as_str())).and_then(|x| x["running"].as_array().cloned()).unwrap_or_default();
+                *lock(&self.here) = here;
+                json!({ "online": true, "team": t, "machines": m, "jobs": j })
+            }
             (t, m, j) => {
                 let err = [t.err(), m.err(), j.err()].into_iter().flatten().next().map(|e| e.to_string()).unwrap_or_default();
                 json!({ "online": false, "error": friendly_error(&err, &cfg.server) })
@@ -533,6 +539,18 @@ impl Core {
             },
         )
         .await
+    }
+
+    /// Jobs on this machine, as of the last overview.
+    pub fn running_here(&self) -> Vec<Value> {
+        lock(&self.here).clone()
+    }
+
+    /// Move a teammate's job off this machine; it continues elsewhere with its progress.
+    pub async fn evict(&self, id: &str) -> Result<()> {
+        let cfg = Config::load()?;
+        client(&cfg).post::<Value, Value>(&format!("/v1/jobs/{id}/evict"), &json!({})).await?;
+        Ok(())
     }
 
     pub async fn cancel(&self, id: &str) -> Result<()> {

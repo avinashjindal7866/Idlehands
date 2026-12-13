@@ -235,6 +235,17 @@ OUT=$(cd "$REPO" && ih me run -- "perl -e 'setpgrp(0,0); \$0=\"$TAG\"; sleep 300
 check "the background process really ran during the job" 'grep -q alive-during-job <<<"$OUT"'
 check "its background process (own process group) is gone" "wait_for '! pgrep -f $TAG >/dev/null' 10"
 
+echo "23. a lender sees whose job runs on their machine and moves just that one off"
+ih l2 pause >/dev/null; wait_for '[ "$(machine_state priya-mac)" = paused ]' 10
+J=$(submit_run -- 'for i in $(seq 1 15); do echo tick $i; sleep 1; done; echo evict-finished')
+wait_for "ih me job $J | head -1 | grep -q 'running on rahul-mac'" 20
+check "the lender's status names the teammate and the job" "wait_for 'ih l1 status 2>/dev/null | grep -q \"running here: $J for avinash\"' 10"
+ih l2 resume >/dev/null
+check "another person cannot move it" "! ih l2 evict $J >/dev/null 2>&1"
+ih l1 evict "$J" >/dev/null
+check "it continues on another machine and finishes" "wait_for 'status_is $J done' 60 && ih me job $J | head -1 | grep -q 'on priya-mac'"
+check "the requester is told the owner needed the machine" "ih me inbox | grep -q 'owner of this machine'"
+
 echo "22. the team server moves to a new address; every machine follows it"
 kill $SERVER; wait $SERVER 2>/dev/null
 PORT2=$((PORT + 1)); [ $PORT2 -gt 65000 ] && PORT2=$((PORT - 1))

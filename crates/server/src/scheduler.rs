@@ -28,6 +28,8 @@ pub struct QueuedJob {
     pub created_ms: u64,
     /// Machine that last held this job (avoid bouncing straight back).
     pub previous_machine: Option<String>,
+    /// Machines whose owner moved this job off them: never placed there again.
+    pub avoid: Vec<String>,
 }
 
 /// Why a machine cannot take a job. `None` from [`ineligible`] means it can.
@@ -46,6 +48,9 @@ pub fn ineligible(job: &QueuedJob, m: &MachineView) -> Option<&'static str> {
     }
     if job.origin_device.as_deref() == Some(m.id.as_str()) {
         return Some("this is the machine the job came from");
+    }
+    if job.avoid.contains(&m.id) {
+        return Some("its owner moved it off that machine");
     }
     let needs = &job.spec.needs;
     if let Some(only) = &needs.machine {
@@ -235,6 +240,7 @@ mod tests {
             },
             created_ms: 0,
             previous_machine: None,
+            avoid: vec![],
         }
     }
 
@@ -288,6 +294,14 @@ mod tests {
         let mut j = job("j", "a", LoginMode::ByoApiKey);
         j.spec.kind = JobKind::Agent { cli: "codex".into(), prompt: "x".into() };
         assert_eq!(ineligible(&j, &machine("m", "r")), Some("agent CLI not installed"));
+    }
+
+    #[test]
+    fn a_job_its_lender_moved_off_never_returns_there() {
+        let mut j = job("j", "a", LoginMode::ByoApiKey);
+        j.avoid = vec!["m".into()];
+        assert_eq!(ineligible(&j, &machine("m", "r")), Some("its owner moved it off that machine"));
+        assert_eq!(ineligible(&j, &machine("m2", "r")), None, "other machines still fine");
     }
 
     #[test]

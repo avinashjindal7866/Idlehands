@@ -92,6 +92,11 @@ async fn save_results(core: State<'_, Arc<Core>>, id: String, folder: String) ->
 }
 
 #[tauri::command]
+async fn evict(core: State<'_, Arc<Core>>, id: String) -> Res<()> {
+    core.evict(&id).await.map_err(e)
+}
+
+#[tauri::command]
 async fn invite(core: State<'_, Arc<Core>>, name: String) -> Res<Value> {
     core.invite(&name).await.map_err(e)
 }
@@ -159,7 +164,15 @@ fn tray_text(core: &Core) -> (String, String, bool) {
     if !st.setup {
         return ("Not on a team yet".into(), "Pause lending".into(), false);
     }
-    let line = if l.paused {
+    let here = core.running_here();
+    let line = if let Some(j) = here.first() {
+        let more = if here.len() > 1 { format!(" (+{} more)", here.len() - 1) } else { String::new() };
+        let mut title: String = j["title"].as_str().unwrap_or("").chars().take(40).collect();
+        if j["title"].as_str().is_some_and(|t| t.chars().count() > 40) {
+            title.push('…');
+        }
+        format!("Running {}'s job: {title}{more}", j["requester"].as_str().unwrap_or("a teammate"))
+    } else if l.paused {
         "Paused".to_string()
     } else if l.lending {
         format!("Lending · CPU {:.0}% · memory {:.0}%", l.cpu, l.mem)
@@ -312,7 +325,7 @@ pub fn run(background: bool) {
         .plugin(tauri_plugin_dialog::init())
         .manage(core)
         .invoke_handler(tauri::generate_handler![
-            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, invite,
+            status, overview, job, create_team, discover, join_team, leave_team, send_command, send_agent, cancel, confirm, apply, save_results, evict, invite,
             messages, send_message, settings, save_settings, set_paused, setup_safe_mode, connect_claude, set_autostart, open_path
         ])
         .setup(move |app| {
