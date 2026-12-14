@@ -676,7 +676,13 @@ impl Core {
     pub async fn dashboard_link(&self) -> Result<String> {
         let cfg = Config::load()?;
         let v: Value = client(&cfg).post("/v1/web-tokens", &json!({})).await?;
-        let base = self.status().team_url.unwrap_or(cfg.server);
+        // On the hosting computer, open it through loopback: company proxies and
+        // security software often intercept the browser's traffic to LAN addresses.
+        let hosted = lock(&self.coordinator).as_ref().map(|r| r.addr.port());
+        let base = match hosted {
+            Some(port) => format!("http://127.0.0.1:{port}"),
+            None => self.status().team_url.unwrap_or(cfg.server),
+        };
         Ok(format!("{}/dashboard#t={}", base.trim_end_matches('/'), v["token"].as_str().unwrap_or("")))
     }
 
