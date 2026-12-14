@@ -66,6 +66,15 @@ export default function SettingsScreen({ ctx }: { ctx: Ctx }) {
                 </select>
               </div>
               <div className="set-row">
+                <div className="grow"><h3>Keep this computer awake</h3><p>A sleeping computer stops its jobs; they move to another machine and start over. The screen can still turn off. On a Mac, closing the lid still sleeps unless it's plugged into a display.</p></div>
+                <select className="select" style={{ width: 160 }} value={s.keep_awake} aria-label="Keep this computer awake"
+                  onChange={(e) => save({ ...s, keep_awake: e.target.value as SettingsView["keep_awake"] })}>
+                  <option value="jobs">While jobs run</option>
+                  <option value="always">Always</option>
+                  <option value="off">Never</option>
+                </select>
+              </div>
+              <div className="set-row">
                 <div className="grow"><h3>Longest job</h3><p>A borrowed job is stopped after this.</p></div>
                 <select className="select" style={{ width: 120 }} value={s.max_job_minutes} onChange={(e) => save({ ...s, max_job_minutes: Number(e.target.value) })}>
                   {[30, 60, 120, 240, 480].map((v) => <option key={v} value={v}>{v < 60 ? `${v} min` : `${v / 60} hour${v > 60 ? "s" : ""}`}</option>)}

@@ -117,6 +117,7 @@ export interface FoundTeam {
 export interface Settings {
   enabled: boolean;
   personal: boolean;
+  keep_awake: "off" | "jobs" | "always";
   level: Level;
   owner_reserve_pct: number;
   battery_floor_pct: number | null;
@@ -290,7 +291,7 @@ const mockMessages: Message[] = [
 ];
 
 let mockSettings: SettingsView = {
-  enabled: true, personal: false, level: "L2", owner_reserve_pct: 40, battery_floor_pct: 30, max_job_minutes: 120,
+  enabled: true, personal: false, keep_awake: "jobs", level: "L2", owner_reserve_pct: 40, battery_floor_pct: 30, max_job_minutes: 120,
   host_account_enabled: true, host_account_users: ["rahul", "priya"], host_account_daily_limit: 5,
   default_login: "host_account", l2_ready: true, l1_runtime: "docker", work_root: "/Users/Shared/idlehands",
 };

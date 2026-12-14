@@ -85,6 +85,9 @@ pub struct Settings {
     pub host_account_users: Vec<String>,
     pub host_account_daily_limit: u32,
     pub default_login: LoginMode,
+    /// Keep this computer awake: off, while jobs run here, or always.
+    #[serde(default)]
+    pub keep_awake: idlehands::awake::KeepAwake,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +105,7 @@ impl Settings {
         Settings {
             enabled: s.enabled,
             personal: s.personal,
+            keep_awake: s.keep_awake,
             level: s.level,
             owner_reserve_pct: s.owner_reserve_pct,
             battery_floor_pct: s.battery_floor_pct,
@@ -135,6 +139,7 @@ impl Settings {
         let s = &mut c.sharing;
         s.enabled = self.enabled;
         s.personal = self.personal;
+        s.keep_awake = self.keep_awake;
         s.level = self.level;
         s.owner_reserve_pct = self.owner_reserve_pct;
         s.battery_floor_pct = self.battery_floor_pct;

@@ -48,6 +48,9 @@ pub struct Sharing {
     /// Where job folders live (default: /Users/Shared/idlehands for L2, ~/.idlehands/work otherwise).
     #[serde(default)]
     pub work_root: Option<PathBuf>,
+    /// Keep this computer awake while it works (default: while a job runs here).
+    #[serde(default)]
+    pub keep_awake: crate::awake::KeepAwake,
 }
 
 fn default_preempt_secs() -> u64 {
@@ -85,6 +88,7 @@ impl Default for Sharing {
             max_job_minutes: 120,
             preempt_after_secs: 30,
             work_root: None,
+            keep_awake: Default::default(),
         }
     }
 }

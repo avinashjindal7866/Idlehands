@@ -241,6 +241,7 @@ fn lock_file(path: &Path) -> Result<DaemonLock> {
 
 pub async fn run(mut cfg: Config) -> Result<()> {
     let _lock = lock_daemon()?;
+    let _awake = (cfg.sharing.keep_awake == crate::awake::KeepAwake::Always).then(crate::awake::hold);
     let home = config::home();
     std::fs::create_dir_all(&home)?;
     let journal = Arc::new(Mutex::new(Journal::open(&home.join("journal.db"))?));
@@ -1057,6 +1058,8 @@ fn tail(s: &str, max: usize) -> String {
 
 pub async fn run_job(ctx: Ctx, a: Assignment, mut stop: watch::Receiver<Option<StopReason>>) {
     let (job, epoch) = (a.job_id.clone(), a.epoch);
+    // Sleeping would stop the job and send it elsewhere to start over.
+    let _awake = (ctx.cfg.sharing.keep_awake != crate::awake::KeepAwake::Off).then(crate::awake::hold);
     {
         let j = ctx.journal.lock().unwrap_or_else(|p| p.into_inner());
         let _ = j.lease_start(&job, epoch);

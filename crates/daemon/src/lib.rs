@@ -1,5 +1,6 @@
 //! Idlehands daemon library: everything the `idlehands` binary uses.
 pub mod apps;
+pub mod awake;
 pub mod capacity;
 pub mod cli;
 pub mod client;

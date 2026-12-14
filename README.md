@@ -29,7 +29,7 @@ itself up to date, and pauses with one click.
 | Send work (⌘N) | Run a command or ask an agent, with your project folder or none, on any free machine or a chosen one; open ports (`localhost:3000` reaches the job's dev server); bring back build outputs |
 | Jobs | Live output, results, cancel, apply changes to your project, save result files (logs, outputs) |
 | Team | People and their machines, invite links, messages and STOP, give-and-take per month, activity log (admins), web dashboard |
-| Settings | Lending on/off, personal machine, CPU kept for you, battery floor, safety level, whose AI account jobs use, Claude Code, open at login, updates, leave/end team |
+| Settings | Lending on/off, personal machine, CPU kept for you, battery floor, keep awake while jobs run (like Caffeine), safety level, whose AI account jobs use, Claude Code, open at login, updates, leave/end team |
 
 ## Use it from Claude Code
 
