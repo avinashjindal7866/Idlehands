@@ -78,7 +78,19 @@ export default function Home({ ctx }: { ctx: Ctx }) {
         <button className="btn primary nodrag" onClick={() => ctx.newJob()}><Icon name="send" size={14} />Send work</button>
       </div>
       <div className="content">
-        {!ov.online && ov.error && <div className="banner bad"><Icon name="wifi" />{ov.error}</div>}
+        {!ov.online && ov.error && (
+          <div className="banner bad">
+            <Icon name="wifi" />
+            <span className="grow">
+              Can't reach your team{status.server ? <> at <span className="mono">{status.server.replace(/^https?:\/\//, "")}</span></> : null}.
+              {" "}{status.hosting ? "The team server on this Mac isn't answering; restart Idlehands." : "Check the Wi-Fi, or that the computer hosting the team is on."}
+              {" "}If this team no longer exists, start over.
+            </span>
+            <button className="btn small" onClick={async () => {
+              try { await api.leaveTeam(); ctx.refresh(); } catch (e) { toast(String(e), true); }
+            }}>Start over</button>
+          </div>
+        )}
         {status.engine_error && <div className="banner bad">{status.engine_error}</div>}
         {status.level_ready && !l.paused && (
           <div className="banner warn">
