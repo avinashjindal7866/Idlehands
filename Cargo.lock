@@ -2133,7 +2133,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "idlehands"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "idlehands-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "idlehands",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "idlehands-discovery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "mdns-sd",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "idlehands-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "idlehands-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
