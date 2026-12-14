@@ -25,6 +25,21 @@ pub struct HostConfig {
     pub port: u16,
 }
 
+/// Why a team address can't be reached, in words a person can act on.
+pub fn unreachable_reason(url: &str, err: &str) -> String {
+    let e = err.to_lowercase();
+    let why = if e.contains("reset") {
+        "The computer hosting the team answered, then cut the connection: its firewall or security software is blocking Idlehands. On that computer, open System Settings → Network → Firewall → Options and set Idlehands to \"Allow incoming connections\" (Windows: allow Idlehands in Windows Security → Firewall). Company laptops often don't allow this; then host the team on another computer and join from the company laptop."
+    } else if e.contains("refused") {
+        "Nothing is answering at that address. Check that Idlehands is open on the computer hosting the team, and that the address is right (Team → Team address on that computer)."
+    } else if e.contains("timed out") || e.contains("timeout") || e.contains("unreachable") || e.contains("no route") {
+        "No answer. Check that both computers are on the same Wi-Fi (not a guest network) and that a VPN isn't routing the traffic elsewhere; also check the hosting computer's firewall."
+    } else {
+        "Check that both computers are on the same network and Idlehands is open on the one hosting the team."
+    };
+    format!("Can't reach the team at {url}. {why}")
+}
+
 pub fn host_path() -> PathBuf {
     config::home().join("host.json")
 }
@@ -443,10 +458,9 @@ impl Core {
         let url = url.trim();
         let url = if url.starts_with("http://") || url.starts_with("https://") { url.to_string() } else { format!("http://{url}") };
         let url = if url.trim_start_matches("http://").trim_start_matches("https://").contains(':') { url } else { format!("{url}:{DEFAULT_PORT}") };
-        Client::with_timeout(&url, None, Duration::from_secs(5))
-            .get::<Value>("/health")
-            .await
-            .with_context(|| format!("Can't reach the team at {url}. Are both computers on the same network?"))?;
+        if let Err(e) = Client::with_timeout(&url, None, Duration::from_secs(5)).get::<Value>("/health").await {
+            bail!("{}", unreachable_reason(&url, &format!("{e:#}")));
+        }
         setup::pair(&url, code, None, level).await.map_err(|e| {
             let m = e.to_string();
             if m.contains("unknown pairing code") {
@@ -929,6 +943,15 @@ mod tests {
     fn friendly_errors() {
         assert!(friendly_error("HTTP 401 unknown device token", "s").contains("removed from the team"));
         assert!(friendly_error("error sending request for url", "http://1.2.3.4:8787").contains("http://1.2.3.4:8787"));
+    }
+
+    #[test]
+    fn unreachable_reasons_say_what_to_do() {
+        let u = "http://192.168.0.102:8787";
+        assert!(unreachable_reason(u, "client error (SendRequest): connection error: Connection reset by peer (os error 54)").contains("Allow incoming connections"));
+        assert!(unreachable_reason(u, "tcp connect error: Connection refused (os error 61)").contains("Idlehands is open"));
+        assert!(unreachable_reason(u, "operation timed out").contains("same Wi-Fi"));
+        assert!(unreachable_reason(u, "weird").starts_with("Can't reach the team at http://192.168.0.102:8787."));
     }
 
     /// Two "computers" (two IDLEHANDS_HOME folders) in one process: one hosts a
