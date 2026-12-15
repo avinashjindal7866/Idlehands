@@ -19,7 +19,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Intel runners: GitHub's Apple-silicon runners are often out of capacity.
+          # The universal build runs on both kinds of Mac.
+          - os: macos-15-intel
             args: --target universal-apple-darwin
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           - os: ubuntu-22.04
@@ -110,15 +112,26 @@ jobs:
         include:
           - os: ubuntu-22.04
             name: linux-x86_64
-          - os: macos-latest
-            name: macos-arm64
+          - os: macos-15-intel
+            name: macos-universal
           - os: windows-latest
             name: windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p idlehands -p idlehands-server
+      - if: runner.os != 'macOS'
+        run: cargo build --release -p idlehands -p idlehands-server
+      - name: Universal macOS binaries (Apple silicon + Intel)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release -p idlehands -p idlehands-server --target aarch64-apple-darwin
+          cargo build --release -p idlehands -p idlehands-server --target x86_64-apple-darwin
+          mkdir -p target/release
+          for b in idlehands idlehands-server; do
+            lipo -create -output "target/release/$b" "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+          done
       - name: Package
         shell: bash
         run: |
